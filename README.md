@@ -12,10 +12,10 @@ Node.js 20 이상과 본인의 Claude 구독에 로그인된 Claude Code CLI가 
    $skill-installer https://github.com/rntlls1366/codex-claude-delegate/tree/main/claude-delegate 스킬을 설치해줘.
    ```
 
-2. 설치된 `claude-delegate` 폴더에서 `.env.example`을 같은 폴더에 `.env`로 복사합니다. 기본 위치는 `~/.codex/skills/claude-delegate`입니다. `CODEX_HOME`을 지정했다면 그 아래의 `skills/claude-delegate`에 설치됩니다. `.env`에 사용할 모델을 적습니다. 예시 파일의 기본값은 `sonnet`입니다.
+2. 설치된 `claude-delegate` 폴더에서 `.env.example`을 같은 폴더에 `.env`로 복사합니다. 기본 위치는 `~/.codex/skills/claude-delegate`입니다. `CODEX_HOME`을 지정했다면 그 아래의 `skills/claude-delegate`에 설치됩니다. `.env`에 사용할 모델을 적습니다. 예시 파일의 기본값은 `opus`입니다.
 
    ```dotenv
-   CLAUDE_MODEL=sonnet
+   CLAUDE_MODEL=opus
    ```
 
 3. 새 Codex 채팅에서 아래처럼 요청합니다.

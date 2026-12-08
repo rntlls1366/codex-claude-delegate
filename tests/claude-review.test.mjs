@@ -168,7 +168,6 @@ test('rejects altered packet and oversized bundles instead of truncating', t => 
 
 test('central env overrides request and saved models and prohibits escalation', t => {
   const f = fixture(t);
-  f.request.model = 'opus';
   f.request.modelSource = 'user';
   const manifest = prepare(f.request, f.out, f.env);
   assert.equal(manifest.model, configuredModel().model);
@@ -203,7 +202,7 @@ test('a freshly installed skill reads its own .env from a different working dire
   const f = fixture(t);
   const installedSkill = path.join(f.home, 'skills', 'claude-delegate');
   copySkill(installedSkill);
-  fs.writeFileSync(path.join(f.root, '.env'), 'CLAUDE_MODEL=opus\n');
+  fs.writeFileSync(path.join(f.root, '.env'), 'CLAUDE_MODEL=sonnet\n');
   const args = [path.join(installedSkill, 'scripts', 'claude-review.mjs'), 'prepare', '--request', '-', '--out', f.out];
   const options = { cwd: f.root, env: { ...process.env, ...f.env } };
   const request = JSON.stringify(f.request);
@@ -217,7 +216,7 @@ test('a freshly installed skill reads its own .env from a different working dire
   fs.copyFileSync(path.join(installedSkill, '.env.example'), settings);
   const prepared = await capture(process.execPath, args, options, request, 10000);
   assert.equal(prepared.code, 0, prepared.stderr);
-  assert.equal(JSON.parse(prepared.stdout).model, 'sonnet');
+  assert.equal(JSON.parse(prepared.stdout).model, 'opus');
   assert.equal(verifyFreshness(f.out).manifest.modelEnvFile, settings);
 });
 
