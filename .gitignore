@@ -1,0 +1,3 @@
+.verification/
+*.local.json
+.env

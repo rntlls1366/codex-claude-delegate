@@ -1,0 +1,1068 @@
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { executeTool, collectChanges } from '../claude-delegate/scripts/implementation-server.mjs';
+import { codexGauge, readCodexUsage } from '../claude-delegate/scripts/codex-usage.mjs';
+
+const installBase = makeTempDirectory(after);
+const skillDir = path.join(installBase, 'codex', 'skills', 'claude-delegate');
+copySkill(skillDir);
+fs.copyFileSync(path.join(skillDir, '.env.example'), path.join(skillDir, '.env'));
+const runner = path.join(skillDir, 'scripts', 'claude-review.mjs');
+const { prepare, verifyFreshness, selectAttempt, checkedEnvironment, buildArguments, findClaude, capture, run, configuredModel, claudeResetAt } = await import(pathToFileURL(runner).href);
+
+function copySkill(destination) {
+  const source = fileURLToPath(new URL('../claude-delegate', import.meta.url));
+  fs.cpSync(source, destination, { recursive: true, filter: file => path.basename(file).toLowerCase() !== '.env' });
+}
+
+test('Codex gauge uses the Codex five-hour bucket and distinguishes zero from unavailable', () => {
+  const short = { usedPercent: 0, windowDurationMins: 300, resetsAt: 1800000000 };
+  const other = { usedPercent: 90, windowDurationMins: 10080 };
+  assert.deepEqual(codexGauge({ rateLimitsByLimitId: { codex: { primary: other, secondary: short } } }),
+    { usedPercentage: 0, windowMinutes: 300, resetAt: 1800000000 });
+  assert.deepEqual(codexGauge({ rateLimits: { primary: other } }),
+    { usedPercentage: 90, windowMinutes: 10080, resetAt: null });
+  assert.throws(() => codexGauge({ rateLimits: { limitId: 'another', primary: short } }));
+  for (const usedPercent of [null, undefined, -1, 101]) {
+    assert.throws(() => codexGauge({ rateLimits: { primary: { usedPercent } } }));
+  }
+});
+
+test('Codex gauge initializes stdio and only requests account rate limits', async t => {
+  const f = fixture(t);
+  const server = path.join(f.base, 'app-server.mjs');
+  fs.writeFileSync(server, `
+    import assert from 'node:assert/strict';
+    import readline from 'node:readline';
+    assert.deepEqual(process.argv.slice(2), ['app-server', '--listen', 'stdio://']);
+    const expected = ['initialize', 'initialized', 'account/rateLimits/read'];
+    for await (const line of readline.createInterface({ input: process.stdin })) {
+      const message = JSON.parse(line);
+      assert.equal(message.method, expected.shift());
+      if (message.method === 'initialize') console.log(JSON.stringify({ id: message.id, result: {} }));
+      if (message.method === 'account/rateLimits/read') {
+        console.log(JSON.stringify({ method: 'account/updated', params: {} }));
+        console.log(JSON.stringify({ id: message.id, result: { rateLimits: { primary: { usedPercent: 32 } } } }));
+      }
+    }
+  `);
+  assert.equal((await readCodexUsage(process.execPath, [server])).usedPercentage, 32);
+});
+
+function makeTempDirectory(cleanup) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-test-'));
+  cleanup(() => {
+    const resolved = fs.realpathSync(base);
+    assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));
+    assert(path.basename(resolved).startsWith('delegate-test-'));
+    fs.rmSync(resolved, { recursive: true, force: true });
+  });
+  return base;
+}
+
+function fixture(t) {
+  const base = makeTempDirectory(callback => t.after(callback));
+  const root = path.join(base, 'repo'), home = path.join(base, 'codex');
+  fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'other'));
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'AGENTS.md'), 'Global: Korean commits');
+  fs.writeFileSync(path.join(root, 'AGENTS.md'), 'Root rules');
+  fs.writeFileSync(path.join(root, 'src', 'AGENTS.md'), 'Shadowed');
+  fs.writeFileSync(path.join(root, 'src', 'AGENTS.override.md'), 'Scoped override');
+  fs.writeFileSync(path.join(root, 'src', 'a.js'), 'export const value = 1;');
+  fs.writeFileSync(path.join(root, 'other', 'b.js'), 'export const other = 2;');
+  const request = { root, files: ['src/a.js', 'other/b.js'], task: 'Review', conversationInstructions: 'Review only, follow scope', authorization: 'Claude에게 검토시켜줘', model: 'sonnet', modelSource: 'codex', modelReason: 'Bounded review', fallbackNames: [], timeoutSeconds: 10 };
+  return { base, root, home, request, out: path.join(base, 'job'), env: { CODEX_HOME: home, CODEX_THREAD_ID: '' } };
+}
+
+test('instruction chains respect global, root, overrides and sibling scopes', t => {
+  const f = fixture(t);
+  const manifest = prepare(f.request, f.out, f.env);
+  assert.deepEqual(manifest.files.map(x => x.instructions.length), [3, 2]);
+  assert.equal(manifest.files[0].instructions.at(-1), path.join(f.root, 'src', 'AGENTS.override.md'));
+  const packet = JSON.parse(fs.readFileSync(path.join(f.out, 'packet.json'), 'utf8'));
+  assert(!packet.instructionSources.some(x => x.content === 'Shadowed'));
+  assert.equal(verifyFreshness(f.out).manifest.model, configuredModel().model);
+});
+
+test('fallbacks and nonempty discovery match the explicit ordered configuration', t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.root, 'other', 'AGENTS.override.md'), '  ');
+  fs.writeFileSync(path.join(f.root, 'other', 'TEAM.md'), 'Fallback');
+  f.request.fallbackNames = ['TEAM.md'];
+  const manifest = prepare(f.request, f.out, f.env);
+  assert.equal(manifest.files[1].instructions.at(-1), path.join(f.root, 'other', 'TEAM.md'));
+});
+
+test('refuses path traversal, absolute files, directories and unsafe fallback names', t => {
+  const f = fixture(t);
+  for (const file of ['../outside.js', path.join(f.root, 'src', 'a.js'), 'src']) {
+    assert.throws(() => prepare({ ...f.request, files: [file] }, f.out, f.env));
+  }
+  assert.throws(() => prepare({ ...f.request, fallbackNames: ['../AGENTS.md'] }, f.out, f.env));
+  assert(!fs.existsSync(f.out));
+});
+
+test('refuses directory junctions leaving root', t => {
+  const f = fixture(t);
+  fs.symlinkSync(f.home, path.join(f.root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => prepare({ ...f.request, files: ['escape/AGENTS.md'] }, f.out, f.env), /escapes root/);
+});
+
+test('rejects a nested repository root that would omit parent instructions', t => {
+  const f = fixture(t);
+  fs.mkdirSync(path.join(f.root, '.git'));
+  assert.throws(() => prepare({ ...f.request, root: path.join(f.root, 'src'), files: ['a.js'] }, f.out, f.env), /use the repository root/);
+});
+
+test('skill metadata permits discovery for natural-language delegation', () => {
+  // This skill intentionally uses only plain one-line strings in its frontmatter.
+  const file = new URL('../claude-delegate/SKILL.md', import.meta.url);
+  const text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+  const match = text.match(/^---\n([\s\S]*?)\n---\n/);
+  assert(match);
+  const fields = Object.fromEntries(match[1].split('\n').map(line => {
+    const entry = line.match(/^([a-z-]+): ([^\n]+)$/);
+    assert(entry, 'Only the supported simple YAML fields are expected');
+    return [entry[1], entry[2]];
+  }));
+  assert.deepEqual(Object.keys(fields).sort(), ['description', 'name']);
+  assert.match(fields.name, /^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+  assert(fields.name.length <= 64);
+  assert(fields.description.length > 0 && fields.description.length <= 1024);
+  assert(!/[<>]/.test(fields.description));
+  assert(!/^\s*\[TODO:/m.test(text));
+  const policy = fs.readFileSync(new URL('../claude-delegate/agents/openai.yaml', import.meta.url), 'utf8');
+  assert.match(policy, /allow_implicit_invocation: true/);
+  assert(fs.existsSync(new URL('../claude-delegate/scripts/claude-review.mjs', import.meta.url)));
+});
+
+test('rejects modified source and newly introduced instruction overrides', t => {
+  const f = fixture(t);
+  prepare(f.request, f.out, f.env);
+  const source = path.join(f.root, 'src', 'a.js');
+  fs.appendFileSync(source, '\n// changed');
+  assert.throws(() => verifyFreshness(f.out), /Source changed/);
+  fs.writeFileSync(source, 'export const value = 1;');
+  fs.writeFileSync(path.join(f.root, 'AGENTS.override.md'), 'New rules');
+  assert.throws(() => verifyFreshness(f.out), /Instruction discovery changed/);
+});
+
+test('rejects altered packet and oversized bundles instead of truncating', t => {
+  const f = fixture(t);
+  prepare(f.request, f.out, f.env);
+  fs.appendFileSync(path.join(f.out, 'packet.json'), ' ');
+  assert.throws(() => verifyFreshness(f.out), /packet has changed/);
+  fs.writeFileSync(path.join(f.root, 'src', 'a.js'), 'a'.repeat(512 * 1024));
+  assert.throws(() => prepare(f.request, path.join(f.base, 'large'), f.env), /exceeds/);
+  assert(!fs.existsSync(path.join(f.base, 'large')));
+});
+
+test('central env overrides request and saved models and prohibits escalation', t => {
+  const f = fixture(t);
+  f.request.model = 'opus';
+  f.request.modelSource = 'user';
+  const manifest = prepare(f.request, f.out, f.env);
+  assert.equal(manifest.model, configuredModel().model);
+  assert.equal(manifest.modelSource, 'env');
+  assert.equal(selectAttempt({ ...manifest, model: 'obsolete-model' }, f.out, false).model, configuredModel().model);
+  assert.throws(() => selectAttempt(manifest, f.out, true, 'Issue'), /escalation is disabled/);
+  fs.mkdirSync(path.join(f.out, 'attempt-1'));
+  assert.throws(() => selectAttempt(manifest, f.out, false), /already exists/);
+});
+
+test('env model parser supports quotes/comments and fails closed without leaking other values', t => {
+  const f = fixture(t);
+  const envFile = path.join(f.base, '.env');
+  for (const value of ['CLAUDE_MODEL=opus', 'export CLAUDE_MODEL="claude-sonnet-4-6" # pin', "CLAUDE_MODEL='sonnet'"]) {
+    fs.writeFileSync(envFile, `OTHER_SECRET=do-not-import\n${value}\n`);
+    assert(configuredModel(envFile).model);
+    assert.equal(process.env.OTHER_SECRET, undefined);
+  }
+  fs.writeFileSync(envFile, 'CLAUDE_MODEL=sonnet');
+  assert.equal(configuredModel(envFile).model, 'sonnet');
+  fs.writeFileSync(envFile, 'CLAUDE_MODEL=opus');
+  assert.equal(configuredModel(envFile).model, 'opus');
+  for (const invalid of ['', 'CLAUDE_MODEL=', 'CLAUDE_MODEL=sonnet\nCLAUDE_MODEL=opus', 'CLAUDE_MODEL=$(whoami)', 'CLAUDE_MODEL="unterminated']) {
+    fs.writeFileSync(envFile, invalid);
+    assert.throws(() => configuredModel(envFile));
+  }
+  fs.unlinkSync(envFile);
+  assert.throws(() => configuredModel(envFile));
+});
+
+test('a freshly installed skill reads its own .env from a different working directory', async t => {
+  const f = fixture(t);
+  const installedSkill = path.join(f.home, 'skills', 'claude-delegate');
+  copySkill(installedSkill);
+  fs.writeFileSync(path.join(f.root, '.env'), 'CLAUDE_MODEL=opus\n');
+  const args = [path.join(installedSkill, 'scripts', 'claude-review.mjs'), 'prepare', '--request', '-', '--out', f.out];
+  const options = { cwd: f.root, env: { ...process.env, ...f.env } };
+  const request = JSON.stringify(f.request);
+
+  const missing = await capture(process.execPath, args, options, request, 10000);
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /Copy \.env\.example from the skill directory and set CLAUDE_MODEL/);
+  assert(!fs.existsSync(f.out));
+
+  const settings = path.join(installedSkill, '.env');
+  fs.copyFileSync(path.join(installedSkill, '.env.example'), settings);
+  const prepared = await capture(process.execPath, args, options, request, 10000);
+  assert.equal(prepared.code, 0, prepared.stderr);
+  assert.equal(JSON.parse(prepared.stdout).model, 'sonnet');
+  assert.equal(verifyFreshness(f.out).manifest.modelEnvFile, settings);
+});
+
+test('rejects credential/provider overrides without disclosing values', () => {
+  for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'NODE_OPTIONS']) {
+    assert.throws(() => checkedEnvironment({ [key]: 'SECRET' }), error => error.message.includes(key) && !error.message.includes('SECRET'));
+  }
+  assert.equal(checkedEnvironment({ PATH: 'test' }).PATH, 'test');
+});
+
+test('CLI arguments disable tool access, MCP, hooks, settings and persistence', () => {
+  const args = buildArguments('opus');
+  assert.equal(args[args.indexOf('--model') + 1], 'opus');
+  assert.equal(args[args.indexOf('--tools') + 1], '');
+  assert.equal(args[args.indexOf('--setting-sources') + 1], '');
+  assert.deepEqual(JSON.parse(args[args.indexOf('--mcp-config') + 1]), { mcpServers: {} });
+  assert(JSON.parse(args[args.indexOf('--settings') + 1]).disableAllHooks);
+  assert.deepEqual(JSON.parse(args[args.indexOf('--settings') + 1]).claudeMdExcludes, ['**/*']);
+  assert(args.includes('--restricted'));
+  assert(args.includes('--no-session-persistence'));
+  assert(!args.includes('--bare'));
+  assert(!args.includes('--dangerously-skip-permissions'));
+  assert(!args.includes('--effort'));
+  assert.equal(JSON.parse(args[args.indexOf('--settings') + 1]).effortLevel, undefined);
+});
+
+test('native discovery and spawning do not interpret shell syntax', async t => {
+  const f = fixture(t);
+  const entry = path.join(f.base, 'fake.mjs');
+  fs.writeFileSync(entry, 'console.log(process.argv[2]);');
+  const found = findClaude(entry, {});
+  const result = await capture(found.command, [...found.prefix, '$(whoami); `echo bad`'], { cwd: f.base }, '', 3000);
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout.trim(), '$(whoami); `echo bad`');
+  assert.throws(() => findClaude(path.join(f.base, 'fake.cmd'), {}), /Shell shims/);
+});
+
+test('child timeout is bounded and UTF-8 survives split output chunks', async t => {
+  const f = fixture(t);
+  const entry = path.join(f.base, 'unicode.mjs');
+  fs.writeFileSync(entry, 'const b=Buffer.from("검토 완료"); process.stdout.write(b.subarray(0,1)); setTimeout(()=>process.stdout.write(b.subarray(1)),20);');
+  const result = await capture(process.execPath, [entry], { cwd: f.base }, '', 3000);
+  assert.equal(result.stdout, '검토 완료');
+  const timed = await capture(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { cwd: f.base }, '', 100);
+  assert.equal(timed.failure, 'timeout');
+});
+
+test('end-to-end fake CLI uses the env model and blocks escalation', async t => {
+  const f = fixture(t);
+  prepare(f.request, f.out, f.env);
+  const cli = path.join(f.base, 'claude.mjs');
+  fs.writeFileSync(cli, `
+    if(process.argv[2]==='--version') console.log('2.1.316 (Claude Code)');
+    else if(process.argv[2]==='update') console.log('Already up to date');
+    else if(process.argv[2]==='auth') console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+    else {
+      let input=''; for await (const chunk of process.stdin) input+=chunk;
+      if(!input.includes('Global: Korean commits') || !input.includes('Scoped override')) process.exit(3);
+      const args=process.argv.slice(2);
+      if(args[args.indexOf('--tools')+1]!=='' || args.includes('--bare')) process.exit(4);
+      const model=args[args.indexOf('--model')+1];
+      console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{outcome:'reviewed',evidence:'검토 완료',findings:[]},modelUsage:{[model+'-resolved']:{}}}));
+    }
+  `);
+  const first = await run(f.out, { claude: cli });
+  assert.equal(first.status, 'success');
+  assert.equal(first.actualModel, configuredModel().model + '-resolved');
+  await assert.rejects(run(f.out, { claude: cli, escalate: true, reason: 'Again' }), /escalation is disabled/);
+});
+
+test('one-step delegation runs with global and ancestor Claude instructions in place', async t => {
+  const f = fixture(t);
+  const userProfile = path.join(f.base, 'profile');
+  fs.mkdirSync(path.join(userProfile, '.claude'), { recursive: true });
+  const ambient = [path.join(userProfile, '.claude', 'CLAUDE.md'), path.join(f.base, 'CLAUDE.local.md')];
+  for (const file of ambient) fs.writeFileSync(file, 'ambient fixture marker');
+  const cli = path.join(f.base, 'mock-claude.mjs');
+  fs.writeFileSync(cli, `
+    if (process.argv[2] === '--version') console.log('2.1.322');
+    else if (process.argv[2] === 'update') console.log('Up to date');
+    else if (process.argv[2] === 'auth') console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+    else {
+      let input = '';
+      for await (const chunk of process.stdin) input += chunk;
+      if (input.includes('ambient fixture marker') || !input.includes('Scoped override')) process.exit(1);
+      console.log(JSON.stringify({type:'result',subtype:'success',structured_output:{outcome:'reviewed',evidence:'reviewed',findings:[]}}));
+    }
+  `);
+  const env = { ...process.env, ...f.env, HOME: userProfile, USERPROFILE: userProfile, TMPDIR: f.base, TEMP: f.base, TMP: f.base };
+  const result = await capture(process.execPath, [runner, 'delegate', '--request', '-', '--claude', cli],
+    { cwd: f.root, env }, JSON.stringify(f.request), 15000);
+  assert.equal(result.code, 0, result.stderr);
+  const job = JSON.parse(result.stdout);
+  assert.equal(job.review, 'reviewed');
+  assert.equal(path.dirname(job.directory), f.base);
+  assert.equal(verifyFreshness(job.directory).manifest.root, f.root);
+  for (const file of ambient) assert.equal(fs.readFileSync(file, 'utf8'), 'ambient fixture marker');
+});
+
+test('empty authentication output fails closed without calling the model', async t => {
+  const f = fixture(t);
+  prepare(f.request, f.out, f.env);
+  const cli = path.join(f.base, 'claude.mjs');
+  fs.writeFileSync(cli, 'if(process.argv[2]==="--version") console.log("2.1.316"); else if(process.argv[2]==="update") console.log("Up to date"); else if(process.argv[2]!=="auth") process.exit(42);');
+  await assert.rejects(run(f.out, { claude: cli }), /Subscription login could not be confirmed/);
+  const result = JSON.parse(fs.readFileSync(path.join(f.out, 'attempt-1', 'result.json'), 'utf8'));
+  assert.equal(result.status, 'failed');
+  assert(!fs.existsSync(path.join(f.out, 'attempt-1', 'stdout.txt')));
+});
+
+test('source changes during preflight stop the delegate and persist the reason', async t => {
+  const f = fixture(t);
+  prepare(f.request, f.out, f.env);
+  const cli = path.join(f.base, 'claude.mjs');
+  fs.writeFileSync(cli, `
+    import fs from 'node:fs';
+    if (process.argv[2] === '--version') console.log('2.1.322');
+    else if (process.argv[2] === 'update') fs.appendFileSync(${JSON.stringify(path.join(f.root, 'src', 'a.js'))}, '\\n// concurrently edited');
+    else if (process.argv[2] === 'auth') console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+    else fs.writeFileSync(${JSON.stringify(path.join(f.base, 'model-called'))}, 'called');
+  `);
+  await assert.rejects(run(f.out, { claude: cli }), /Source changed/);
+  const result = JSON.parse(fs.readFileSync(path.join(f.out, 'attempt-1', 'result.json'), 'utf8'));
+  assert.equal(result.status, 'failed');
+  assert.match(result.error, /Source changed/);
+  assert(!fs.existsSync(path.join(f.base, 'model-called')));
+});
+
+test('zero exit status with error envelope is not a successful review', async t => {
+  const f = fixture(t);
+  prepare(f.request, f.out, f.env);
+  const cli = path.join(f.base, 'claude.mjs');
+  fs.writeFileSync(cli, `
+    if(process.argv[2]==='--version') console.log('2.1.316 (Claude Code)');
+    else if(process.argv[2]==='update') console.log('Already up to date');
+    else if(process.argv[2]==='auth') console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+    else { process.stdin.resume(); process.stdin.on('end',()=>console.log(JSON.stringify({type:'result',subtype:'success',is_error:true,result:'Quota error'}))); }
+  `);
+  await assert.rejects(run(f.out, { claude: cli }), /invalid result/);
+  await assert.rejects(run(f.out, { claude: cli, escalate: true, reason: 'Retry' }), /escalation is disabled/);
+});
+
+test('implementation collects nested rules for new files and protects guidance', t => {
+  const f = fixture(t);
+  const request = { ...f.request, mode: 'implement', architecture: 'Keep the existing API.', acceptanceCriteria: 'New module exports value.', files: ['src/new/deep.js'], allowedFiles: ['src/new/deep.js'], tests: [] };
+  const manifest = prepare(request, f.out, f.env);
+  assert.equal(manifest.files[0].hash, null);
+  assert.equal(manifest.files[0].instructions.at(-1), path.join(f.root, 'src', 'AGENTS.override.md'));
+  verifyFreshness(f.out);
+  fs.mkdirSync(path.join(f.root, 'src', 'new'));
+  fs.writeFileSync(path.join(f.root, 'src', 'new', 'AGENTS.md'), 'New scoped rule');
+  assert.throws(() => verifyFreshness(f.out), /discovery changed/);
+  assert.throws(() => prepare({ ...request, files: ['AGENTS.md'], allowedFiles: ['AGENTS.md'] }, path.join(f.base, 'invalid'), f.env), /Cannot delegate/);
+  assert.throws(() => prepare({ ...request, architecture: '' }, path.join(f.base, 'invalid'), f.env), /architecture/);
+});
+
+test('implementation tools enforce declared read/write paths and fixed tests', async t => {
+  const f = fixture(t);
+  const config = { workspace: f.root, files: ['src/a.js', 'other/b.js', 'new.js'], allowedFiles: ['src/a.js', 'new.js'], tests: [{ id: 'unit', command: process.execPath, args: ['-e', 'console.log("ok")'] }], auditPath: path.join(f.base, 'tools.jsonl') };
+  await assert.rejects(executeTool(config, 'write_file', { path: 'other/b.js', content: 'bad' }), /outside/);
+  await assert.rejects(executeTool(config, 'read_file', { path: '../codex/AGENTS.md' }), /escapes/);
+  await assert.rejects(executeTool(config, 'run_test', { id: 'shell' }), /not authorized/);
+  await executeTool(config, 'write_file', { path: 'new.js', content: 'export const created = true;' });
+  assert.equal((await executeTool(config, 'read_file', { path: 'new.js' })).content, 'export const created = true;');
+  assert.equal((await executeTool(config, 'run_test', { id: 'unit' })).passed, true);
+  await executeTool(config, 'delete_file', { path: 'new.js' });
+  assert.equal((await executeTool(config, 'read_file', { path: 'new.js' })).content, null);
+});
+
+test('workspace validation detects unlisted outputs and changed read-only context', t => {
+  const f = fixture(t);
+  const config = { workspace: path.join(f.root, 'other'), files: ['b.js'], allowedFiles: [] };
+  const originals = [{ relative: 'b.js', content: 'export const other = 2;', hash: 'baseline' }];
+  fs.writeFileSync(path.join(config.workspace, 'extra.js'), 'unexpected');
+  assert.throws(() => collectChanges(config, originals), /Unexpected file/);
+  fs.unlinkSync(path.join(config.workspace, 'extra.js'));
+  fs.writeFileSync(path.join(config.workspace, 'b.js'), 'changed');
+  assert.throws(() => collectChanges(config, originals), /Read-only/);
+});
+
+test('implementation file tools reject dangling junctions even for declared paths', async t => {
+  const f = fixture(t);
+  const target = path.join(f.base, 'target');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, path.join(f.root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  fs.rmdirSync(target);
+  const relative = path.join('linked', 'new.js');
+  const config = { workspace: f.root, files: [relative], allowedFiles: [relative], tests: [], auditPath: path.join(f.base, 'audit.jsonl') };
+  await assert.rejects(executeTool(config, 'write_file', { path: relative, content: 'bad' }), /Symlink/);
+  assert(!fs.existsSync(target));
+});
+
+test('implementation lifecycle retains changes, checks fresh test evidence, never integrates', async t => {
+  const f = fixture(t);
+  const server = new URL('../claude-delegate/scripts/implementation-server.mjs', import.meta.url).href;
+  for (const behavior of ['pass', 'stale', 'missing']) {
+    const out = path.join(f.base, behavior);
+    const request = { ...f.request, mode: 'implement', architecture: 'Keep exports stable.', acceptanceCriteria: 'value is 2', files: ['src/a.js'], allowedFiles: ['src/a.js'], tests: [{ id: 'unit', command: process.execPath, args: ['-e', 'const fs=require("fs");if(!fs.readFileSync("src/a.js","utf8").includes("2"))process.exit(1);'] }] };
+    prepare(request, out, f.env);
+    const cli = path.join(f.base, `fake-${behavior}.mjs`);
+    fs.writeFileSync(cli, `
+      import fs from 'node:fs';
+      import {executeTool} from ${JSON.stringify(server)};
+      if(process.argv[2]==='--version') console.log('2.1.316 (Claude Code)');
+      else if(process.argv[2]==='update') console.log('Already up to date');
+      else if(process.argv[2]==='auth') console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+      else {
+        for await(const chunk of process.stdin) {}
+        const args=process.argv.slice(2);
+        const mcp=JSON.parse(args[args.indexOf('--mcp-config')+1]);
+        const config=JSON.parse(fs.readFileSync(mcp.mcpServers.implementation.args[1],'utf8'));
+        await executeTool(config,'write_file',{path:'src/a.js',content:'export const value = 2;'});
+        if(${JSON.stringify(behavior)}!=='missing') await executeTool(config,'run_test',{id:'unit'});
+        if(${JSON.stringify(behavior)}==='stale') await executeTool(config,'write_file',{path:'src/a.js',content:'export const value = 3;'});
+        console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{outcome:'implemented',evidence:'Edited and checked the export.'}}));
+      }
+    `);
+    if (behavior === 'pass') {
+      const result = await run(out, { claude: cli });
+      assert.equal(result.status, 'pending_verification');
+      assert.equal(result.cliStatus, 'success');
+      assert.equal(result.implementation.integrated, false);
+      assert.deepEqual(result.implementation.changedFiles, [path.join('src', 'a.js')]);
+      assert(result.implementation.tests[0].passed);
+      await assert.rejects(run(out, { claude: cli, escalate: true, reason: 'More' }), /escalation is disabled/);
+    } else await assert.rejects(run(out, { claude: cli }), /Required tests/);
+    assert.equal(fs.readFileSync(path.join(f.root, 'src', 'a.js'), 'utf8'), 'export const value = 1;');
+    assert(fs.existsSync(path.join(out, 'attempt-1', 'changes.json')));
+  }
+});
+
+test('automatic update runs before auth and model, and failures block both', async t => {
+  const f = fixture(t);
+  for (const failUpdate of [false, true]) {
+    const out = path.join(f.base, failUpdate ? 'failed-update' : 'updated');
+    prepare(f.request, out, f.env);
+    const cli = path.join(f.base, `update-${failUpdate}.mjs`);
+    const log = path.join(f.base, `calls-${failUpdate}.jsonl`);
+    fs.writeFileSync(cli, `
+      import fs from 'node:fs';
+      fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv[2])+'\\n');
+      if(process.argv[2]==='--version') console.log('2.1.316');
+      else if(process.argv[2]==='update') { console.log('Update checked'); process.exit(${failUpdate ? 1 : 0}); }
+      else if(process.argv[2]==='auth') console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+      else { process.stdin.resume(); process.stdin.on('end',()=>console.log(JSON.stringify({type:'result',subtype:'success',is_error:false,structured_output:{outcome:'reviewed',evidence:'OK',findings:[]}}))); }
+    `);
+    if (failUpdate) await assert.rejects(run(out, { claude: cli }), /automatic update failed/);
+    else assert.equal((await run(out, { claude: cli })).claudeVersion, '2.1.316');
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(calls, failUpdate ? ['--version', 'update'] : ['--version', 'update', '--version', 'auth', '-p']);
+    const update = JSON.parse(fs.readFileSync(path.join(out, 'attempt-1', 'update.json'), 'utf8'));
+    assert.equal(update.status, failUpdate ? 'failed' : 'success');
+  }
+});
+
+test('batch runs independent sessions with one preflight, bounded concurrency and partial results', async t => {
+  const f = fixture(t);
+  const server = new URL('../claude-delegate/scripts/implementation-server.mjs', import.meta.url).href;
+  const cli = path.join(f.base, 'batch-claude.mjs');
+  const log = path.join(f.base, 'batch-calls.jsonl');
+  fs.writeFileSync(cli, `
+    import fs from 'node:fs';
+    import path from 'node:path';
+    import { setTimeout } from 'node:timers/promises';
+    import { executeTool } from ${JSON.stringify(server)};
+    const base = ${JSON.stringify(f.base)};
+    const log = event => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(event) + '\\n');
+    const [command, ...args] = process.argv.slice(2);
+    if (command === '--version') { log({command}); console.log('2.1.316'); }
+    else if (command === 'update') log({command});
+    else if (command === 'auth') {
+      log({command});
+      console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+    } else {
+      let input = '';
+      for await (const chunk of process.stdin) input += chunk;
+      const { task } = JSON.parse(input);
+      log({command:'start', task, cwd:process.cwd()});
+      fs.writeFileSync(path.join(base, task + '.started'), '');
+      const waitForStart = async dependency => {
+        const until = Date.now() + 5000;
+        while (!fs.existsSync(path.join(base, dependency + '.started'))) {
+          if (Date.now() > until) throw new Error('Expected concurrent session: ' + dependency);
+          await setTimeout(20);
+        }
+      };
+      if (task === 'slow-review') await waitForStart('failing-review');
+      if (task === 'implement') {
+        await waitForStart('slow-review');
+        const mcp = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
+        const config = JSON.parse(fs.readFileSync(mcp.mcpServers.implementation.args[1], 'utf8'));
+        await executeTool(config, 'write_file', {path:'src/a.js',content:'export const value = 2;'});
+      }
+      log({command:'finish', task});
+      const structured_output = task === 'implement' ? {outcome:'implemented',evidence:'Updated the export.'} : {outcome:'reviewed',evidence:task,findings:[]};
+      console.log(JSON.stringify({type:'result',subtype:'success',is_error:task==='failing-review',result:task,structured_output}));
+    }
+  `);
+  const implementation = {
+    mode: 'implement', architecture: 'Keep the module API.', acceptanceCriteria: 'Value is 2.',
+    files: ['src/a.js'], allowedFiles: ['src/a.js'], tests: [],
+  };
+  const requests = ['slow-review', 'implement', 'failing-review', 'last-review'].map(id => ({
+    id, request: { ...f.request, task: id, ...(id === 'implement' ? implementation : {}) },
+  }));
+  const output = await capture(process.execPath, [runner, 'delegate-batch', '--request', '-', '--claude', cli, '--concurrency', '2'],
+    { cwd: f.root, env: { ...process.env, ...f.env, TMPDIR: f.base, TEMP: f.base, TMP: f.base } }, JSON.stringify({ requests }), 15000);
+  assert.equal(output.code, 1, output.stderr);
+  const result = JSON.parse(output.stdout);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.concurrency, 2);
+  assert.deepEqual(result.results.map(({ id, status }) => [id, status]), [
+    ['slow-review', 'success'], ['implement', 'pending_verification'], ['failing-review', 'failed'], ['last-review', 'success'],
+  ]);
+  assert.match(output.stderr, /\[failing-review\] failed/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(result.directory, 'result.json'), 'utf8')), result);
+  assert.equal(JSON.parse(fs.readFileSync(result.updateFile, 'utf8')).status, 'success');
+  const details = result.results.map(task => JSON.parse(fs.readFileSync(task.resultFile, 'utf8')));
+  assert.equal(details[0].review, 'slow-review');
+  assert.deepEqual(details[1].implementation.changedFiles, [path.join('src', 'a.js')]);
+  assert.equal(details[1].implementation.integrated, false);
+  assert.equal(details[2].status, 'failed');
+  assert.equal(fs.readFileSync(path.join(f.root, 'src', 'a.js'), 'utf8'), 'export const value = 1;');
+
+  const events = fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(events.slice(0, 4).map(event => event.command), ['--version', 'update', '--version', 'auth']);
+  const modelEvents = events.slice(4);
+  let active = 0, peak = 0;
+  for (const { command } of modelEvents) {
+    assert(['start', 'finish'].includes(command), `Unexpected CLI call: ${command}`);
+    active += command === 'start' ? 1 : -1;
+    peak = Math.max(peak, active);
+  }
+  const starts = modelEvents.filter(event => event.command === 'start');
+  assert.deepEqual(starts.map(event => event.task).sort(), requests.map(request => request.id).sort());
+  assert.equal(new Set(starts.map(event => event.cwd)).size, requests.length);
+  assert.equal(peak, 2);
+  assert.equal(active, 0);
+});
+
+test('batch validates input before CLI calls and reports shared authentication failure', async t => {
+  const f = fixture(t);
+  const cli = path.join(f.base, 'batch-claude.mjs');
+  const log = path.join(f.base, 'calls.log');
+  fs.writeFileSync(cli, `
+    import fs from 'node:fs';
+    fs.appendFileSync(${JSON.stringify(log)}, process.argv[2] + '\\n');
+    if (process.argv[2] === '--version') console.log('2.1.316');
+    if (process.argv[2] === 'auth') console.log(JSON.stringify({loggedIn:false}));
+  `);
+  const options = { cwd: f.root, env: { ...process.env, ...f.env, TMPDIR: f.base, TEMP: f.base, TMP: f.base } };
+  const args = [runner, 'delegate-batch', '--request', '-', '--claude', cli];
+  const first = { id: 'a', request: f.request };
+  const valid = { requests: [first, { ...first, id: 'b' }] };
+  for (const [input, extra, message] of [
+    [valid, ['--concurrency', '0'], /positive integer/],
+    [{ requests: [first, first] }, [], /unique IDs/],
+    [{ requests: [first, { id: 'invalid', request: {} }] }, [], /Cannot prepare batch request invalid/],
+  ]) {
+    const output = await capture(process.execPath, [...args, ...extra], options, JSON.stringify(input), 10000);
+    assert.equal(output.code, 1);
+    assert.match(output.stderr, message);
+  }
+  assert(!fs.existsSync(log));
+
+  const output = await capture(process.execPath, args, options, JSON.stringify(valid), 10000);
+  assert.equal(output.code, 1);
+  const result = JSON.parse(output.stdout);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.concurrency, 3);
+  assert.match(result.error, /Subscription login/);
+  assert.deepEqual(result.results.map(task => task.status), ['blocked', 'blocked']);
+  assert(result.results.every(task => task.resultFile === null && !fs.existsSync(path.join(task.directory, 'attempt-1'))));
+  assert.equal(fs.readFileSync(log, 'utf8'), '--version\nupdate\n--version\nauth\n');
+});
+
+function orchestrationFixture(t, modelScript) {
+  const f = fixture(t);
+  const cli = path.join(f.base, 'orchestration-claude.mjs');
+  const log = path.join(f.base, 'calls.log');
+  fs.writeFileSync(cli, `
+    import fs from 'node:fs';
+    import { setTimeout } from 'node:timers/promises';
+    const logFile = ${JSON.stringify(log)};
+    const log = value => fs.appendFileSync(logFile, value + '\\n');
+    const command = process.argv[2];
+    log(command);
+    if (command === '--version') console.log('2.1.316');
+    else if (command === 'auth') console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+    else if (command === '-p') {
+      let input = '';
+      for await (const chunk of process.stdin) input += chunk;
+      const packet = JSON.parse(input);
+      const finish = payload => console.log(JSON.stringify({type:'result',subtype:'success',...payload}));
+      log('task:' + packet.task);
+      ${modelScript}
+    }
+  `);
+  const options = { cwd: f.root, env: { ...process.env, ...f.env, TMPDIR: f.base, TEMP: f.base, TMP: f.base } };
+  const invoke = (args, input) => capture(process.execPath, [runner, ...args], options, JSON.stringify(input) ?? '', 15000);
+  const batchArgs = ['delegate-batch', '--request', '-', '--claude', cli];
+  const implementation = { ...f.request, mode: 'implement', architecture: 'Keep exports.', acceptanceCriteria: 'Value is 1.', allowedFiles: ['src/a.js'], tests: [] };
+  return { ...f, runner, cli, log, options, invoke, batchArgs, implementation };
+}
+
+test('verification requires an explicit verdict and preserves earlier decisions in order', async t => {
+  const f = orchestrationFixture(t, `
+    finish({structured_output:{outcome:'already_satisfied',evidence:'The export already matches.'}});
+  `);
+  const output = await f.invoke(f.batchArgs, { requests: [{ id: 'implementation', request: f.implementation }] });
+  assert.equal(output.code, 0, output.stderr);
+  const batch = JSON.parse(output.stdout);
+  assert.equal(batch.status, 'pending_verification');
+  const [{ directory }] = batch.results;
+  const verify = payload => f.invoke(['verify', '--run', directory, '--request', '-'], payload);
+  const status = async () => JSON.parse((await f.invoke(['status', batch.directory])).stdout);
+
+  for (const invalid of [{ evidence: 'Missing status.' }, { status: 'failed', evidence: 'Invalid status.' }]) {
+    const result = await verify(invalid);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /requires an explicit status/);
+  }
+  assert.equal((await status()).status, 'pending_verification');
+  const accepted = await verify({ status: 'verified', evidence: 'Initial acceptance check passed.' });
+  assert.equal(accepted.code, 0, accepted.stderr);
+  assert.equal((await status()).status, 'success');
+
+  const rejected = await verify({ status: 'rejected', evidence: 'Project verification found a failure.' });
+  assert.equal(rejected.code, 1);
+  const verdict = JSON.parse(rejected.stdout);
+  assert.equal(verdict.status, 'rejected');
+  const snapshot = await status();
+  assert.equal(snapshot.status, 'failed');
+  assert.equal(snapshot.results[0].status, 'rejected');
+  assert.equal(snapshot.results[0].error, verdict.evidence);
+  assert.equal(snapshot.results[0].verificationFile, verdict.verificationFile);
+  const previous = JSON.parse(accepted.stdout);
+  assert.equal(JSON.parse(fs.readFileSync(previous.verificationFile, 'utf8')).evidence, previous.evidence);
+
+  const concurrent = await Promise.all(['Recheck A.', 'Recheck B.'].map(evidence => verify({ status: 'verified', evidence })));
+  assert(concurrent.every(result => result.code === 0));
+  const written = concurrent.map(result => JSON.parse(result.stdout).verificationFile);
+  assert.equal(new Set(written).size, 2);
+  const history = fs.readdirSync(path.dirname(verdict.verificationFile)).sort();
+  assert.deepEqual(history, ['1.json', '2.json', '3.json', '4.json']);
+  assert.equal(path.basename((await status()).results[0].verificationFile), '4.json');
+});
+
+test('review reports distinguish complete zero findings, incomplete reviews, and blockers', async t => {
+  const f = orchestrationFixture(t, `
+    const schema = JSON.parse(process.argv[process.argv.indexOf('--json-schema') + 1]);
+    if (!schema.required.includes('findings')) process.exit(9);
+    if (packet.task === 'legacy-blocker') finish({result:'Blocked: missing implementation. No review was performed.'});
+    else if (packet.task === 'unstructured') finish({result:'Finished without a structured report.'});
+    else {
+      const findings = packet.task === 'partial' ? ['P2 src/a.js:1 Wrong export.'] : [];
+      finish({structured_output:{outcome:packet.task,evidence:'Review scope for ' + packet.task,findings}});
+    }
+  `);
+  const makeBatch = tasks => f.invoke(f.batchArgs, { requests: tasks.map(id => ({ id, request: { ...f.request, task: id } })) });
+  const blocked = await makeBatch(['legacy-blocker']);
+  assert.equal(blocked.code, 1);
+  const blockedBatch = JSON.parse(blocked.stdout);
+  assert.equal(blockedBatch.status, 'failed');
+  assert.equal(blockedBatch.results[0].status, 'blocked');
+  assert.match(blockedBatch.results[0].error, /missing implementation/);
+
+  const partial = await makeBatch(['partial']);
+  assert.equal(partial.code, 1);
+  assert.equal(JSON.parse(partial.stdout).status, 'partial');
+  const mixed = await makeBatch(['reviewed', 'partial', 'blocked', 'unstructured']);
+  assert.equal(mixed.code, 1);
+  assert(mixed.stdout, mixed.stderr);
+  const results = JSON.parse(mixed.stdout).results;
+  assert.deepEqual(results.map(({ status, outcome, findingCount }) => [status, outcome, findingCount]), [
+    ['success', 'reviewed', 0], ['partial', 'partial', 1], ['blocked', 'blocked', 0], ['failed', undefined, undefined],
+  ]);
+  const detail = JSON.parse(fs.readFileSync(results[1].resultFile, 'utf8'));
+  assert.match(detail.review, /Wrong export/);
+  assert.equal(detail.cliStatus, 'success');
+});
+
+function testEvidenceFixture(t) {
+  const server = new URL('../claude-delegate/scripts/implementation-server.mjs', import.meta.url).href;
+  return orchestrationFixture(t, `
+    const { executeTool } = await import(${JSON.stringify(server)});
+    const args = process.argv;
+    const mcp = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
+    const config = JSON.parse(fs.readFileSync(mcp.mcpServers.implementation.args[1], 'utf8'));
+    await executeTool(config, 'write_file', {path:'src/a.js',content:'export const value = 2;'});
+    for (const test of config.tests) await executeTool(config, 'run_test', {id:test.id});
+    if (packet.task === 'rerun') await executeTool(config, 'run_test', {id:'first'});
+    finish({structured_output:{outcome:'implemented',evidence:'Updated the staged export and ran the supplied tests.'}});
+  `);
+}
+
+test('test evidence is invalidated by a later test that modifies the submitted files', async t => {
+  const f = testEvidenceFixture(t);
+  const readExport = 'const fs = require("node:fs"); const file = "src/a.js";';
+  const check = value => ({ id: 'first', command: process.execPath, args: ['-e', `${readExport} if (!fs.readFileSync(file, "utf8").includes("${value}")) process.exit(1);`] });
+  const mutate = { id: 'mutator', command: process.execPath, args: ['-e', `${readExport} fs.writeFileSync(file, "export const value = 3;");`] };
+  const request = { ...f.implementation, tests: [check(2), mutate] };
+  const output = await f.invoke(['delegate', '--request', '-', '--claude', f.cli, '--out', f.out], request);
+  assert.equal(output.code, 1);
+  assert.match(output.stderr, /did not pass on the final workspace/);
+  const attempt = path.join(f.out, 'attempt-1');
+  const result = JSON.parse(fs.readFileSync(path.join(attempt, 'result.json'), 'utf8'));
+  assert.deepEqual(result.implementation.tests.map(test => test.passed), [false, false]);
+  const audit = fs.readFileSync(path.join(attempt, 'tools.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(audit[1].result.passed, true);
+  assert.equal(audit[2].result.code, 0);
+  assert.notEqual(audit[2].result.beforeHash, audit[2].result.afterHash);
+  assert.equal(audit[2].result.afterHash, result.implementation.workspaceHash);
+  const finalRun = await capture(process.execPath, check(2).args, { cwd: result.implementation.workspace }, '', 10000);
+  assert.equal(finalRun.code, 1);
+
+  const rerunOut = path.join(f.base, 'rerun');
+  const rerun = await f.invoke(['delegate', '--request', '-', '--claude', f.cli, '--out', rerunOut], { ...request, task: 'rerun', tests: [check(3), mutate] });
+  assert.equal(rerun.code, 1);
+  const rerunResult = JSON.parse(fs.readFileSync(path.join(rerunOut, 'attempt-1', 'result.json'), 'utf8'));
+  assert.deepEqual(rerunResult.implementation.tests.map(test => test.passed), [true, false]);
+});
+
+test('verbose passing tests keep separate logs without bloating the audit', async t => {
+  const f = testEvidenceFixture(t);
+  const tests = ['alpha', 'beta'].map(id => ({ id, command: process.execPath, args: ['-e', `process.stdout.write('${id[0]}'.repeat(2300000)); process.stderr.write('${id}');`] }));
+  const output = await f.invoke(['delegate', '--request', '-', '--claude', f.cli, '--out', f.out], { ...f.implementation, tests });
+  assert.equal(output.code, 0, output.stderr);
+  const result = JSON.parse(output.stdout);
+  assert.equal(result.status, 'pending_verification');
+  for (const test of result.implementation.tests) {
+    assert(test.passed);
+    assert.equal(fs.statSync(test.stdoutFile).size, 2300000);
+    assert.equal(fs.readFileSync(test.stderrFile, 'utf8'), test.id);
+  }
+  assert.notEqual(result.implementation.tests[0].stdoutFile, result.implementation.tests[1].stdoutFile);
+  const audit = path.join(f.out, 'attempt-1', 'tools.jsonl');
+  assert(fs.statSync(audit).size < 4096);
+  const entries = fs.readFileSync(audit, 'utf8').trim().split('\n').map(JSON.parse);
+  assert(entries.slice(1).every(({ result }) => !Object.hasOwn(result, 'stdout') && !Object.hasOwn(result, 'stderr') && result.beforeHash === result.afterHash));
+});
+
+test('structured implementation outcomes distinguish blockers, no-op work and Codex verification', async t => {
+  const f = orchestrationFixture(t, `
+    const schema = JSON.parse(process.argv[process.argv.indexOf('--json-schema') + 1]);
+    if (!schema.properties.outcome.enum.includes('blocked')) process.exit(9);
+    const evidence = packet.task === 'blocked' ? 'required context missing' : 'The original export already matches.';
+    const structured_output = packet.task.startsWith('unstructured') ? undefined : {outcome:packet.task,evidence};
+    const result = packet.task === 'unstructured-blocked' ? 'Blocked: required context missing' : 'Work summary';
+    finish({result,structured_output});
+  `);
+  const output = await f.invoke(f.batchArgs, { requests: [
+    { id: 'needs-context', request: { ...f.implementation, task: 'blocked' } },
+    { id: 'check-existing', request: { ...f.implementation, task: 'already_satisfied', allowedFiles: ['other/b.js'] } },
+    { id: 'invalid-claim', request: { ...f.implementation, task: 'implemented', files: ['new.js'], allowedFiles: ['new.js'] } },
+    { id: 'legacy-text', request: { ...f.implementation, task: 'unstructured', files: ['other/new.js'], allowedFiles: ['other/new.js'] } },
+  ] });
+  assert.equal(output.code, 1, output.stderr);
+  const batch = JSON.parse(output.stdout);
+  assert.equal(batch.status, 'partial');
+  const [blocked, candidate, bad, unstructured] = batch.results;
+  assert.deepEqual(batch.results.map(task => task.status), ['blocked', 'pending_verification', 'failed', 'failed']);
+  assert(batch.results.every(task => task.cliStatus === 'success'));
+  assert.match(blocked.error, /required context missing/);
+  assert.equal(candidate.outcome, 'already_satisfied');
+  assert.match(bad.error, /disagrees with the observed file changes/);
+  assert.match(unstructured.error, /structured implementation outcome/);
+  const single = await f.invoke(['delegate', '--request', '-', '--claude', f.cli], { ...f.implementation, task: 'unstructured-blocked' });
+  assert.equal(single.code, 1, single.stderr);
+  assert.equal(JSON.parse(single.stdout).status, 'blocked');
+  assert.match(JSON.parse(single.stdout).error, /required context missing/);
+  const verify = (task, evidence, status = 'verified') => f.invoke(['verify', '--run', task.directory, '--request', '-'], { status, evidence });
+  assert.match((await verify(blocked, 'Checked')).stderr, /pending verification/);
+  assert.match((await verify(candidate, '')).stderr, /nonempty evidence/);
+  const verified = await verify(candidate, 'Inspected the original export and checked the acceptance criteria.');
+  assert.equal(verified.code, 0, verified.stderr);
+  const record = JSON.parse(verified.stdout);
+  assert.equal(record.status, 'verified');
+  assert.equal(record.taskId, 'check-existing');
+  const status = async () => JSON.parse((await f.invoke(['status', batch.directory])).stdout);
+  assert.equal((await status()).results[1].status, 'verified');
+  fs.appendFileSync(path.join(candidate.directory, 'attempt-1', 'changes.json'), '\n');
+  assert.match((await verify(candidate, 'Checked')).stderr, /have changed/);
+  assert.equal((await status()).results[1].status, 'pending_verification');
+});
+
+test('batch refuses normalized write collisions before starting Claude even with concurrency one', async t => {
+  const f = orchestrationFixture(t, 'finish({result:"Unexpected model call"});');
+  for (const [first, second] of [
+    ['src/a.js', 'other/../src/a.js'],
+    ['missing', 'missing/child.js'],
+    ...(process.platform === 'win32' ? [['File.js', 'file.js']] : []),
+  ]) {
+    const requests = [first, second].map((file, index) => ({
+      id: `writer-${index}`, request: { ...f.implementation, files: [file], allowedFiles: [file] },
+    }));
+    const output = await f.invoke([...f.batchArgs, '--concurrency', '1'], { requests });
+    assert.equal(output.code, 1);
+    assert.match(output.stderr, /Write conflict between writer-0 and writer-1/);
+    assert.deepEqual(JSON.parse(output.stdout).results.map(task => task.status), ['blocked', 'blocked']);
+  }
+  assert(!fs.existsSync(f.log));
+});
+
+test('account rejection stops queued work and lets an already-running worker finish', async t => {
+  const f = orchestrationFixture(t, `
+    if (packet.task === 'rejected') {
+      const until = Date.now() + 5000;
+      while (!fs.readFileSync(logFile, 'utf8').includes('task:in-flight')) {
+        if (Date.now() > until) throw new Error('Expected in-flight task');
+        await setTimeout(20);
+      }
+      finish({is_error:true,api_error_status:401,result:'Unauthorized'});
+    } else if (packet.task === 'in-flight') {
+      const until = Date.now() + 5000;
+      const batchFile = process.env.DELEGATE_TEST_BATCH_FILE;
+      while (!JSON.parse(fs.readFileSync(batchFile, 'utf8')).error) {
+        if (Date.now() > until) throw new Error('Expected stopped dispatch');
+        await setTimeout(20);
+      }
+      finish({structured_output:{outcome:'reviewed',evidence:'Review complete',findings:[]}});
+    } else finish({result:'Unexpected model call'});
+  `);
+  f.options.env.DELEGATE_TEST_BATCH_FILE = path.join(f.out, 'result.json');
+  const requests = ['rejected', 'in-flight', 'queued'].map(id => ({ id, request: { ...f.request, task: id } }));
+  const output = await f.invoke([...f.batchArgs, '--concurrency', '2', '--out', f.out], { requests });
+  assert.equal(output.code, 1, output.stderr);
+  const result = JSON.parse(output.stdout);
+  assert.equal(result.status, 'partial');
+  assert.match(result.error, /credentials \(401\)/);
+  assert.deepEqual(result.results.map(task => task.status), ['failed', 'success', 'blocked']);
+  assert.equal(result.results[2].resultFile, null);
+  assert(!fs.readFileSync(f.log, 'utf8').includes('task:queued'));
+});
+
+test('batch status distinguishes a live runner from an interrupted task and never-started work', async t => {
+  const f = orchestrationFixture(t, `
+    if (packet.task === 'wait') {
+      log('worker-pid:' + process.pid);
+      const until = Date.now() + 8000;
+      while (!fs.existsSync(process.env.DELEGATE_TEST_RELEASE) && Date.now() < until) await setTimeout(20);
+      log('wait-finished');
+    }
+    finish({structured_output:{outcome:'reviewed',evidence:'Review complete',findings:[]}});
+  `);
+  const release = path.join(f.base, 'release');
+  f.options.env.DELEGATE_TEST_RELEASE = release;
+  const requests = ['first', 'wait', 'queued'].map(id => ({ id, request: { ...f.request, task: id } }));
+  const child = spawn(process.execPath, [f.runner, ...f.batchArgs, '--concurrency', '1', '--out', f.out], { ...f.options, stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+  const closed = once(child, 'close');
+  child.stdin.end(JSON.stringify({ requests }));
+  const stateFile = path.join(f.out, 'result.json');
+  const hasLog = entry => fs.existsSync(f.log) && fs.readFileSync(f.log, 'utf8').includes(entry);
+  const workerIsAlive = () => {
+    if (!hasLog('worker-pid:')) return false;
+    const pid = Number(fs.readFileSync(f.log, 'utf8').match(/worker-pid:(\d+)/)[1]);
+    try { process.kill(pid, 0); return true; }
+    catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  };
+  try {
+    for (let until = Date.now() + 5000; !hasLog('worker-pid:'); await delay(20)) assert(Date.now() < until, 'waiting worker never started');
+    const active = await f.invoke(['status', f.out]);
+    assert.equal(active.code, 0, active.stderr);
+    assert.deepEqual(JSON.parse(active.stdout).results.map(task => task.status), ['success', 'running', 'queued']);
+    assert(child.kill());
+    await closed;
+    const output = await f.invoke(['status', f.out]);
+    assert.equal(output.code, 0, output.stderr);
+    const interrupted = JSON.parse(output.stdout);
+    assert.equal(interrupted.status, 'interrupted');
+    assert.deepEqual(interrupted.results.map(task => task.status), ['success', 'interrupted', 'queued']);
+    assert.equal(JSON.parse(fs.readFileSync(interrupted.results[0].resultFile, 'utf8')).review, 'Review complete');
+    assert(interrupted.results[1].resultFile);
+    assert.equal(interrupted.results[2].resultFile, null);
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(saved.status, 'running');
+    // Simulate the gap between the final attempt write and publication in the batch summary.
+    Object.assign(saved.results[0], { status: 'running', resultFile: null });
+    fs.writeFileSync(stateFile, JSON.stringify(saved));
+    const recovered = JSON.parse((await f.invoke(['status', f.out])).stdout);
+    assert.equal(recovered.results[0].status, 'success');
+    assert.equal(recovered.results[0].resultFile, interrupted.results[0].resultFile);
+  } finally {
+    child.kill();
+    await closed;
+    fs.writeFileSync(release, '');
+    for (let until = Date.now() + 8000; workerIsAlive() && !hasLog('wait-finished') && Date.now() < until;) await delay(20);
+  }
+});
+
+test('follow-up links to prior audit and stages current source with only the supplied handoff', t => {
+  const f = fixture(t);
+  const parent = prepare(f.request, f.out, f.env);
+  const file = path.join(f.root, 'src', 'a.js');
+  fs.writeFileSync(file, 'export const value = 3;');
+  const request = { ...f.request, parentTaskId: parent.taskId, parentRun: f.out, handoff: 'The prior review asked about export compatibility.' };
+  assert.throws(() => prepare({ ...request, parentTaskId: 'different' }, path.join(f.base, 'invalid'), f.env), /must match/);
+  assert.throws(() => prepare({ ...request, handoff: '' }, path.join(f.base, 'invalid'), f.env), /nonempty handoff/);
+  const child = path.join(f.base, 'follow-up');
+  const manifest = prepare(request, child, f.env);
+  assert.equal(manifest.parentRun, fs.realpathSync(f.out));
+  assert.equal(manifest.parentTaskId, parent.taskId);
+  const packet = JSON.parse(verifyFreshness(child).packetText);
+  assert.equal(packet.handoff, request.handoff);
+  assert.equal(packet.files[0].content, 'export const value = 3;');
+  assert(!Object.hasOwn(packet, 'parentRun'));
+
+  const oldBatch = path.join(f.base, 'old-batch');
+  const oldTask = path.join(oldBatch, 'task-1');
+  const { taskId, ...oldManifest } = prepare(f.request, oldTask, f.env);
+  assert.equal(taskId, 'task-1');
+  fs.writeFileSync(path.join(oldTask, 'manifest.json'), JSON.stringify(oldManifest));
+  fs.writeFileSync(path.join(oldBatch, 'result.json'), JSON.stringify({ results: [{ id: 'review-api', directory: oldTask }] }));
+  const legacyFollowUp = prepare({ ...request, parentRun: oldTask, parentTaskId: 'review-api' }, path.join(f.base, 'legacy-follow-up'), f.env);
+  assert.equal(legacyFollowUp.parentTaskId, 'review-api');
+});
+
+test('missing file reports reach both task and batch results without expanding the staged files', async t => {
+  const f = orchestrationFixture(t, `
+    const schema = JSON.parse(process.argv[process.argv.indexOf('--json-schema') + 1]);
+    if (!schema.required.includes('requestedFiles')) process.exit(2);
+    const path = packet.task === 'invalid' ? '../secret' : 'src/caller.js';
+    finish({structured_output:{outcome:packet.mode === 'review' ? 'partial' : 'blocked',
+      evidence:'Caller needed', findings:[], requestedFiles:[{path,reason:'Check the call site'}]}});
+  `);
+  const requests = [f.request, f.implementation, {...f.request, task:'invalid'}].map((request, i) => ({id:'job-' + i, request}));
+  const reply = await f.invoke(f.batchArgs, {requests});
+  assert.equal(reply.code, 1, reply.stderr);
+  const {results} = JSON.parse(reply.stdout);
+  assert.deepEqual(results.map(r => r.status), ['partial', 'blocked', 'failed']);
+  for (const task of results.slice(0, 2)) {
+    const expected = [{path:'src/caller.js', reason:'Check the call site'}];
+    assert.deepEqual(task.requestedFiles, expected);
+    assert.deepEqual(JSON.parse(fs.readFileSync(task.resultFile)).requestedFiles, expected);
+    assert.equal(JSON.parse(verifyFreshness(task.directory).packetText).files.length, 2);
+  }
+  assert.match(results[2].error, /relative file path/);
+});
+
+test('saved sessions fork from a completed parent within the same contract and use current files', async t => {
+  const f = orchestrationFixture(t, `
+    const args = process.argv.slice(2), option = name => args[args.indexOf(name) + 1];
+    const id = option('--session-id');
+    if (args.includes('--no-session-persistence') || !args.includes('--restricted')) process.exit(8);
+    if (packet.handoff) {
+      if (!args.includes('--fork-session') || option('--resume') !== packet.handoff ||
+          !packet.files.some(f => f.content === 'updated source')) process.exit(9);
+    }
+    finish({session_id:id, structured_output:{outcome:'already_satisfied', evidence:'Checked latest snapshot', requestedFiles:[]}});
+  `);
+  const delegate = async (request, dir) => {
+    const reply = await f.invoke(['delegate','--request','-','--out',dir,'--claude',f.cli], request);
+    assert.equal(reply.code, 0, reply.stderr);
+    return JSON.parse(reply.stdout);
+  };
+  const parent = await delegate({...f.implementation, sessionMode:'save'}, f.out);
+  fs.writeFileSync(path.join(f.root, 'src/a.js'), 'updated source');
+  const request = {...f.implementation, sessionMode:'resume', parentTaskId:parent.taskId, parentRun:f.out, handoff:parent.session.id};
+  for (const change of [{task:'another task'}, {allowedFiles:['other/b.js']}, {authorization:'different'},
+      {files:['src/a.js']}, {tests:[{id:'new',command:process.execPath,args:['--version']}]}]) {
+    assert.throws(() => prepare({...request, ...change}, path.join(f.base,'invalid'), f.env), /scope changed/);
+  }
+  const [a,b] = await Promise.all(['a','b'].map(name => delegate(request, path.join(f.base,name))));
+  for (const child of [a,b]) {
+    assert.equal(child.session.parentId, parent.session.id);
+    assert.notEqual(child.session.id, parent.session.id);
+    assert.equal(child.status, 'pending_verification');
+    assert.notEqual(child.implementation.workspace, parent.implementation.workspace);
+  }
+  assert.notEqual(a.session.id, b.session.id);
+  const grandchild = await delegate({...request,parentTaskId:a.taskId,parentRun:a.directory,handoff:a.session.id}, path.join(f.base,'grandchild'));
+  assert.equal(grandchild.session.parentId, a.session.id);
+  fs.appendFileSync(path.join(f.root,'AGENTS.md'), 'New instruction');
+  assert.throws(() => prepare(request, path.join(f.base,'invalid'), f.env), /scope changed/);
+});
+
+test('resume fails closed for legacy, unsaved and unconfirmed sessions', async t => {
+  const f = orchestrationFixture(t, `finish({structured_output:{outcome:'reviewed', evidence:'done', findings:[]}});`);
+  for (const mode of ['save','fresh']) {
+    const dir = path.join(f.base, mode);
+    const reply = await f.invoke(['delegate','--request','-','--out',dir,'--claude',f.cli], {...f.request,sessionMode:mode});
+    assert.equal(reply.code, mode === 'save' ? 1 : 0);
+    const result = JSON.parse(fs.readFileSync(path.join(dir,'attempt-1','result.json')));
+    assert.equal(result.session, undefined);
+    assert.throws(() => prepare({...f.request,parentRun:dir,parentTaskId:mode,handoff:'recheck',sessionMode:'resume'}, f.out, f.env), /no completed resumable/);
+  }
+});
+
+test('Claude reset labels retain their time zone across midnight, New Year and DST', () => {
+  for (const [label, checkedAt, expected] of [
+    ['Dec 3, 9:10pm (Asia/Seoul)', '2026-12-03T08:30Z', '2026-12-03T12:10Z'],
+    ['Jan 1, 12am (Asia/Seoul)', '2026-12-31T14:30Z', '2026-12-31T15:00Z'],
+    ['12:10am (America/New_York)', '2026-07-02T03:30Z', '2026-07-02T04:10Z'],
+    ['Nov 1, 1:30am (America/New_York)', '2026-11-01T05:50Z', '2026-11-01T06:30Z'],
+    ['Dec 3, 12pm (Asia/Kathmandu)', '2026-12-03T05:00Z', '2026-12-03T06:15Z'],
+  ]) assert.equal(claudeResetAt(label, checkedAt), Date.parse(expected) / 1000);
+  for (const label of [null, 'unknown', 'Dec 3, 9pm (Unknown/Zone)', 'Feb 31, 3pm (UTC)']) {
+    assert.equal(claudeResetAt(label, '2026-12-03T08:30Z'), null);
+  }
+});
+
+test('usage reads the five-hour limit without updating or running a model turn', async t => {
+  const f = fixture(t);
+  const cli = path.join(f.base, 'usage-claude.mjs');
+  const calls = path.join(f.base, 'usage-calls.jsonl');
+  fs.writeFileSync(cli, `
+    import fs from 'node:fs';
+    const args = process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
+    if (args[0] === 'auth') {
+      console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty'}));
+    } else {
+      console.log(JSON.stringify({type:'result',subtype:'success',num_turns:Number(process.env.USAGE_TEST_TURNS),result:process.env.USAGE_TEST_OUTPUT}));
+    }
+  `);
+  const runUsage = (result, turns = 0) => capture(process.execPath, [runner, 'usage', '--claude', cli], {
+    cwd: f.root,
+    env: { ...process.env, ...f.env, TMPDIR: f.base, TEMP: f.base, TMP: f.base, USAGE_TEST_OUTPUT: result, USAGE_TEST_TURNS: String(turns) },
+  }, '', 10000);
+
+  const available = await runUsage('Current session: 23.5% used · resets Dec 3, 3:59pm (Asia/Seoul)\nCurrent week (all models): 80% used\nShowing last-known usage');
+  assert.equal(available.code, 0, available.stderr);
+  const result = JSON.parse(available.stdout);
+  assert.deepEqual({ ...result, checkedAt: null }, {
+    status: 'success', checkedAt: null, usedPercentage: 23.5, remainingPercentage: 76.5,
+    resetLabel: 'Dec 3, 3:59pm (Asia/Seoul)', resetAt: claudeResetAt('Dec 3, 3:59pm (Asia/Seoul)', result.checkedAt), stale: true,
+  });
+  assert(Number.isFinite(Date.parse(result.checkedAt)));
+
+  const absent = await runUsage('Current week (all models): 80% used');
+  assert.equal(absent.code, 1);
+  assert.equal(JSON.parse(absent.stdout).status, 'unavailable');
+  assert(!Object.hasOwn(JSON.parse(absent.stdout), 'remainingPercentage'));
+
+  const unexpectedTurn = await runUsage('Current session: 0% used', 1);
+  assert.equal(unexpectedTurn.code, 1);
+  assert.match(unexpectedTurn.stderr, /zero model turns/);
+
+  const logged = fs.readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(logged.map(args => args[0]), ['auth', '-p', 'auth', '-p', 'auth', '-p']);
+  for (const args of logged.filter(args => args[0] === '-p')) {
+    assert.equal(args.at(-1), '/usage');
+    assert.equal(args[args.indexOf('--output-format') + 1], 'json');
+    assert.equal(args[args.indexOf('--tools') + 1], '');
+    assert(args.includes('--no-session-persistence'));
+    assert(!args.includes('--disable-slash-commands'));
+  }
+});
