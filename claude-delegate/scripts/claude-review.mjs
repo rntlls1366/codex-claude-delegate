@@ -493,7 +493,8 @@ async function runPrepared(directory, { escalate = false, reason, claude, batch,
     }
     audit.cliStatus = 'running';
     writeJsonAtomic(resultFile, audit);
-    const output = await capture(executable.command, [...executable.prefix, ...args], { cwd: working, env }, packetText, manifest.timeoutSeconds * 1000, activityTask?.spawned);
+    const onSpawn = activityTask && (child => activityTask.spawned(child, packet.task));
+    const output = await capture(executable.command, [...executable.prefix, ...args], { cwd: working, env }, packetText, manifest.timeoutSeconds * 1000, onSpawn);
     let response;
     try { response = JSON.parse(output.stdout); } catch { /* Invalid output is a failed run. */ }
     const apiErrorStatus = response?.api_error_status ?? null;

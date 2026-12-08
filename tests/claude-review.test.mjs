@@ -4,14 +4,45 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepare, verifyFreshness, selectAttempt, checkedEnvironment, buildArguments, findClaude, capture, run, configuredModel, claudeResetAt } from '../claude-delegate/scripts/claude-review.mjs';
 import { executeTool, collectChanges } from '../claude-delegate/scripts/implementation-server.mjs';
 import { codexGauge, readCodexUsage } from '../claude-delegate/scripts/codex-usage.mjs';
+import { openActivityRecord } from '../claude-delegate/scripts/activity-monitor.mjs';
 
 const runner = fileURLToPath(new URL('../claude-delegate/scripts/claude-review.mjs', import.meta.url));
+
+test('activity publishes the prompt prefix and spawn time of each live worker', t => {
+  const directory = path.join(fixture(t).base, 'activity');
+  const record = openActivityRecord(directory, 'chat', null, 4);
+  t.after(() => record.close());
+  const file = path.join(directory, fs.readdirSync(directory)[0]);
+  const read = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const children = [new EventEmitter(), new EventEmitter()];
+  const first = record.task(), second = record.task();
+  const since = Date.now();
+  assert.deepEqual(read().sessions, []);
+  first.spawned(children[0], '  첫째\n작업  ');
+  const family = '👩‍💻';
+  second.spawned(children[1], '가'.repeat(71) + family + '숨김');
+  record.task().finish();
+  record.skip(1);
+  const { running, queued, sessions } = read();
+  assert.deepEqual([running, queued], [2, 0]);
+  assert.deepEqual(sessions.map(s => s.preview), ['첫째 작업', '가'.repeat(71) + family + '...']);
+  assert.notEqual(sessions[0].id, sessions[1].id);
+  assert(sessions.every(s => s.startedAt >= since && s.startedAt <= Date.now()));
+  children[0].emit('close');
+  first.finish();
+  assert.deepEqual(read().sessions, [sessions[1]]);
+  children[1].emit('close');
+  second.finish();
+  assert.deepEqual([read().sessions, read().running, read().queued], [[], 0, 0]);
+  record.close();
+  assert(!fs.existsSync(file));
+});
 
 test('Codex gauge uses the Codex five-hour bucket and distinguishes zero from unavailable', () => {
   const short = { usedPercent: 0, windowDurationMins: 300, resetsAt: 1800000000 };

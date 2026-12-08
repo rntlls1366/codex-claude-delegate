@@ -24,6 +24,9 @@ namespace ClaudeDelegate
         int GaugeTop { get { return rows.Count == 0 ? 16 : 54; } }
         int ActivityTop { get { return GaugeTop + GaugeHeight; } }
         const int RowHeight = 108;
+        const int WorkerPitch = 46;
+        const int WorkerLineHeight = 34;
+        int workersPerLine = 5;
         const int MarginSize = 24;
         const int PopupGap = 8;
         // Claude palette from getdesign.md/design-md/claude/preview.
@@ -85,6 +88,15 @@ namespace ClaudeDelegate
             [DataMember(Name = "title")] public string Title { get; set; }
             [DataMember(Name = "running")] public int Running { get; set; }
             [DataMember(Name = "queued")] public int Queued { get; set; }
+            [DataMember(Name = "sessions")] public List<WorkerSession> Sessions { get; set; }
+        }
+
+        [DataContract]
+        sealed class WorkerSession
+        {
+            [DataMember(Name = "id")] public string Id { get; set; }
+            [DataMember(Name = "preview")] public string Preview { get; set; }
+            [DataMember(Name = "startedAt")] public long StartedAt { get; set; }
         }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -231,8 +243,12 @@ namespace ClaudeDelegate
         {
             var screen = Screen.FromPoint(trayPosition);
             var area = screen.WorkingArea;
-            var contentHeight = ActivityTop + Math.Max(1, rows.Count) * RowHeight + MarginSize;
-            ClientSize = new Size(Math.Min(PopupWidth, area.Width - 2 * PopupGap), Math.Min(contentHeight, Math.Min(480, area.Height - 2 * PopupGap)));
+            int width = Math.Min(PopupWidth, area.Width - 2 * PopupGap);
+            workersPerLine = Clamp((width - SystemInformation.VerticalScrollBarWidth - 2 * MarginSize - 32) / WorkerPitch, 1, 5);
+            int contentHeight = ActivityTop + MarginSize;
+            if (rows.Count == 0) contentHeight += RowHeight;
+            foreach (var row in rows) contentHeight += ChatHeight(row);
+            Size = new Size(width, Math.Min(contentHeight, Math.Min(480, area.Height - 2 * PopupGap)));
             AutoScrollMinSize = new Size(0, contentHeight);
             int x = Clamp(trayPosition.X - Width + 16, area.Left + PopupGap, area.Right - Width - PopupGap);
             int y = Clamp(trayPosition.Y - Height - PopupGap, area.Top + PopupGap, area.Bottom - Height - PopupGap);
@@ -246,6 +262,11 @@ namespace ClaudeDelegate
         static int Clamp(int value, int min, int max)
         {
             return Math.Max(min, Math.Min(value, max));
+        }
+
+        int ChatHeight(Activity row)
+        {
+            return RowHeight + Math.Max(0, row.Running - 1) / workersPerLine * WorkerLineHeight;
         }
 
         protected override bool ProcessCmdKey(ref Message message, Keys keyData)
@@ -278,16 +299,19 @@ namespace ClaudeDelegate
                     if (age.TotalSeconds > 12) continue;
                     using (var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                     {
-                        if (stream.Length > 4096) continue;
+                        if (stream.Length > 4 * 1024 * 1024) continue;
                         var run = (Activity)Serializer.ReadObject(stream);
                         Guid chatId;
                         if (run == null || !Guid.TryParseExact(run.ChatId, "D", out chatId)
                             || run.Running < 0 || run.Queued < 0 || (run.Running == 0 && run.Queued == 0)) continue;
+                        if (run.Sessions == null) run.Sessions = new List<WorkerSession>();
+                        run.Sessions.RemoveAll(session => session == null);
                         Activity chat;
                         if (chats.TryGetValue(run.ChatId, out chat))
                         {
                             chat.Running += run.Running;
                             chat.Queued += run.Queued;
+                            chat.Sessions.AddRange(run.Sessions);
                             if (String.IsNullOrWhiteSpace(chat.Title)) chat.Title = run.Title;
                         }
                         else chats.Add(run.ChatId, run);
@@ -298,6 +322,9 @@ namespace ClaudeDelegate
                 catch (SerializationException) { }
             }
             var result = new List<Activity>(chats.Values);
+            foreach (var chat in result)
+                chat.Sessions.Sort((a, b) => a.StartedAt != b.StartedAt
+                    ? a.StartedAt.CompareTo(b.StartedAt) : String.CompareOrdinal(a.Id, b.Id));
             result.Sort((left, right) => StringComparer.OrdinalIgnoreCase.Compare(left.Title ?? left.ChatId, right.Title ?? right.ChatId));
             return result;
         }
@@ -405,6 +432,18 @@ namespace ClaudeDelegate
             }
         }
 
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (running > 0) Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            Invalidate();
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
@@ -413,6 +452,11 @@ namespace ClaudeDelegate
             using (var frameBorder = new Pen(Border))
                 g.DrawRectangle(frameBorder, 0, 0, width - 1, ClientSize.Height - 1);
             g.TranslateTransform(0, AutoScrollPosition.Y);
+            var pointer = PointToClient(Cursor.Position);
+            bool inside = ClientRectangle.Contains(pointer);
+            pointer.Offset(0, -AutoScrollPosition.Y);
+            Rectangle hovered = Rectangle.Empty;
+            WorkerSession session = null;
             if (rows.Count > 0)
             {
                 DrawText(g, String.Format("Codex 채팅 {0}개", rows.Count), caption, Muted, new Rectangle(MarginSize, 12, width - 220, 24));
@@ -438,10 +482,14 @@ namespace ClaudeDelegate
                     DrawText(g, "z", caption, Coral, new Rectangle(83 + frame / 12 % 3, ActivityTop + 17 - frame / 6 % 5, 20, 19));
                     DrawText(g, "휴식 중", titleFont, Ink, new Rectangle(110, ActivityTop + 34, width - 160, 32));
                 }
-                for (int index = 0; index < rows.Count; index++)
+                int rowTop = ActivityTop;
+                var viewport = new Rectangle(0, -AutoScrollPosition.Y, width, ClientSize.Height);
+                foreach (var row in rows)
                 {
-                    var row = rows[index];
-                    var bounds = new Rectangle(MarginSize, ActivityTop + index * RowHeight, width - 2 * MarginSize - 1, RowHeight - 8);
+                    int height = ChatHeight(row);
+                    var bounds = new Rectangle(MarginSize, rowTop, width - 2 * MarginSize - 1, height - 8);
+                    rowTop += height;
+                    if (!bounds.IntersectsWith(viewport)) continue;
                     DrawCard(g, card, border, bounds);
                     int left = bounds.Left + 16;
                     string shortId = row.ChatId.Substring(0, 13) + "…" + row.ChatId.Substring(row.ChatId.Length - 4);
@@ -451,18 +499,55 @@ namespace ClaudeDelegate
                     if (row.Running > 0) g.FillEllipse(dot, bounds.Right - 87, bounds.Y + 23, 6, 6);
                     DrawText(g, String.Format("실행 {0}", row.Running), number, row.Running > 0 ? Ink : Muted, new Rectangle(bounds.Right - 77, bounds.Y + 13, 61, 25), true);
                     DrawText(g, String.Format("대기 {0}", row.Queued), caption, Muted, new Rectangle(bounds.Right - 77, bounds.Y + 40, 61, 20), true);
-                    int shown = Math.Min(row.Running, Math.Min(5, Math.Max(1, (bounds.Width - 72) / 46)));
-                    for (int worker = 0; worker < shown; worker++)
+                    int spritesTop = bounds.Y + 66;
+                    int firstLine = Math.Max(0, (viewport.Top - spritesTop - awake.Height) / WorkerLineHeight);
+                    int lastLine = Math.Max(0, (viewport.Bottom - spritesTop + 5) / WorkerLineHeight);
+                    int end = Math.Min(row.Running, (lastLine + 1) * workersPerLine);
+                    for (int worker = firstLine * workersPerLine; worker < end; worker++)
                     {
                         int step = (frame + worker * 3) % 10;
                         int bob = step < 5 ? 0 : 3;
-                        int x = left + worker * 46;
-                        g.DrawImageUnscaled(step == 7 ? eyesClosed : awake, x, bounds.Y + 66 - bob);
+                        int x = left + worker % workersPerLine * WorkerPitch;
+                        int y = spritesTop + worker / workersPerLine * WorkerLineHeight;
+                        g.DrawImageUnscaled(step == 7 ? eyesClosed : awake, x, y - bob);
+                        var hit = new Rectangle(x - 3, y - 5, awake.Width + 6, awake.Height + 8);
+                        if (inside && hit.Contains(pointer))
+                        {
+                            hovered = hit;
+                            session = worker < row.Sessions.Count ? row.Sessions[worker] : null;
+                        }
                     }
-                    if (row.Running > shown)
-                        DrawText(g, "+" + (row.Running - shown), caption, Coral, new Rectangle(left + shown * 46, bounds.Y + 66, 46, 24));
+                }
+                if (!hovered.IsEmpty)
+                {
+                    g.ResetTransform();
+                    hovered.Offset(0, AutoScrollPosition.Y);
+                    DrawSessionTip(g, hovered, session, border);
                 }
             }
+        }
+
+        void DrawSessionTip(Graphics g, Rectangle anchor, WorkerSession session, Pen border)
+        {
+            const int height = 68;
+            int width = Math.Min(344, ClientSize.Width - 2 * PopupGap);
+            int x = Clamp(anchor.Left, PopupGap, ClientSize.Width - width - PopupGap);
+            int y = anchor.Top - height - PopupGap;
+            if (y < PopupGap) y = anchor.Bottom + PopupGap;
+            y = Clamp(y, PopupGap, ClientSize.Height - height - PopupGap);
+            using (var fill = new SolidBrush(Background))
+                DrawCard(g, fill, border, new Rectangle(x, y, width, height));
+            string preview = session == null || String.IsNullOrWhiteSpace(session.Preview) ? "지시문 정보 없음" : session.Preview;
+            DrawText(g, preview, titleFont, Ink, new Rectangle(x + 16, y + 8, width - 32, 26));
+            string elapsed = "시작 시각 미확인";
+            if (session != null && session.StartedAt > 0)
+            {
+                long seconds = Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - session.StartedAt) / 1000;
+                elapsed = seconds >= 3600 ? String.Format("{0}시간 {1}분 {2}초", seconds / 3600, seconds / 60 % 60, seconds % 60)
+                    : seconds >= 60 ? String.Format("{0}분 {1}초", seconds / 60, seconds % 60) : seconds + "초";
+                elapsed = "경과 " + elapsed;
+            }
+            DrawText(g, elapsed, caption, Coral, new Rectangle(x + 16, y + 36, width - 32, 22));
         }
 
         void DrawUsage(Graphics g, UsageGauge gauge, int left, int span, Color color)

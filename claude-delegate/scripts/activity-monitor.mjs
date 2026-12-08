@@ -36,12 +36,18 @@ function beginActivity(count) {
   if (process.platform !== 'win32' || !process.env.LOCALAPPDATA || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(chatId ?? '')) return;
 
   const directory = path.join(process.env.LOCALAPPDATA, 'ClaudeDelegate', 'activity');
+  const record = openActivityRecord(directory, chatId, chatTitle(chatId), count);
+  try { startViewer(directory); } catch { console.error('Claude activity window could not be started'); }
+  return record;
+}
+
+export function openActivityRecord(directory, chatId, title, count) {
   const file = path.join(directory, `run-${randomUUID()}.json`);
   const temporary = `${file}.tmp`;
-  const state = { chatId, title: chatTitle(chatId), running: 0, queued: count };
+  const state = { chatId, title, sessions: [], queued: count };
   fs.mkdirSync(directory, { recursive: true });
   function publish() {
-    fs.writeFileSync(temporary, JSON.stringify(state));
+    fs.writeFileSync(temporary, JSON.stringify({ ...state, running: state.sessions.length }));
     fs.renameSync(temporary, file);
   }
   function refresh() {
@@ -49,7 +55,6 @@ function beginActivity(count) {
   }
 
   publish();
-  try { startViewer(directory); } catch { console.error('Claude activity window could not be started'); }
   // A detached window discards records whose writer stopped renewing the file.
   const heartbeat = setInterval(refresh, 2000).unref();
   return {
@@ -60,13 +65,14 @@ function beginActivity(count) {
     task() {
       let started = false;
       return {
-        spawned(child) {
+        spawned(child, instruction) {
           started = true;
+          const session = { id: randomUUID(), startedAt: Date.now(), preview: instructionPreview(instruction) };
           state.queued -= 1;
-          state.running += 1;
+          state.sessions.push(session);
           refresh();
           child.once('close', () => {
-            state.running -= 1;
+            state.sessions.splice(state.sessions.indexOf(session), 1);
             refresh();
           });
         },
@@ -85,6 +91,19 @@ function beginActivity(count) {
       }
     },
   };
+}
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+function instructionPreview(instruction) {
+  const line = instruction.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  let preview = '', count = 0;
+  for (const { segment } of graphemes.segment(line)) {
+    if (count === 72 || preview.length + segment.length > 256) return preview.trimEnd() + '...';
+    preview += segment;
+    count++;
+  }
+  return preview;
 }
 
 export async function withActivity(count, operation) {

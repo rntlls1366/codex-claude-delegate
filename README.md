@@ -48,7 +48,7 @@ node ./claude-delegate/scripts/claude-review.mjs delegate-batch --request batch.
 
 동시 실행 상한의 기본값은 `3`입니다. 쓰기 경로가 겹치면 Claude 호출 전에 배치를 중단합니다. stderr에 배치 디렉터리가 표시되며, `node ./claude-delegate/scripts/claude-review.mjs status <batch-directory>`로 검토 완료·부분 완료·차단과 구현 검증 상태를 조회할 수 있습니다. 구현은 `verify`에 `verified` 또는 `rejected`를 근거와 함께 전달해 판정 이력을 남깁니다. [병렬 위임 형식과 상태](claude-delegate/SKILL.md#여러-claude-세션에-병렬-위임) · [구현 검증 절차](claude-delegate/references/implementation.md#codex-verification-and-integration)
 
-Windows에서 Codex 채팅으로 위임하면 시스템 트레이에 **Claude 작업 현황** 아이콘이 자동으로 표시됩니다. 아이콘을 클릭하면 채팅별 실행 수와 대기 수를 볼 수 있습니다. 작업이 끝난 뒤에도 아이콘이 남고, 클릭하면 쉬는 캐릭터와 **휴식 중** 상태가 표시됩니다.
+Windows에서 Codex 채팅으로 위임하면 시스템 트레이에 **Claude 작업 현황** 아이콘이 자동으로 표시됩니다. 아이콘을 클릭하면 채팅별 실행 수와 대기 수를 볼 수 있습니다. 실행 중인 캐릭터에 마우스를 올리면 해당 세션의 지시문 앞부분과 Claude 실행 후 경과 시간이 표시됩니다. 작업이 끝난 뒤에도 아이콘이 남고, 클릭하면 쉬는 캐릭터와 **휴식 중** 상태가 표시됩니다.
 
 패널 상단의 Codex·Claude 게이지는 각 계정의 5시간 한도 중 사용한 비율과 제공되는 초기화 시각을 표시합니다. Codex 계정의 한도 구간이 다르면 서비스가 반환한 구간을 표시합니다. 패널을 열면 로그인된 로컬 CLI로 조회하고, 계속 열어 두면 1분마다 갱신합니다. 닫혀 있는 동안에는 새 조회를 시작하지 않습니다. 일시적인 오류가 발생하면 이전 값에 **마지막 확인값**, 이전 값이 없으면 **조회 불가**를 표시합니다.
 
