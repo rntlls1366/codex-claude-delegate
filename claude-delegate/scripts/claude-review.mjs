@@ -59,27 +59,12 @@ export function within(root, candidate) {
   return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
 }
 
-export function configuredModel(envFile) {
-  if (envFile === undefined) {
-    const configFile = fileURLToPath(new URL('../model-config.json', import.meta.url));
-    const config = JSON.parse(readText(configFile));
-    if (typeof config?.envFile !== 'string' || !config.envFile.trim()) throw new Error('model-config.json must specify envFile');
-    envFile = path.resolve(path.dirname(configFile), config.envFile);
+export function configuredModel(configFile = fileURLToPath(new URL('../model-config.json', import.meta.url))) {
+  const { model } = JSON.parse(readText(configFile)) ?? {};
+  if (typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(model)) {
+    throw new Error(`Set "model" in ${configFile} to a Claude model alias or ID`);
   }
-  if (typeof envFile !== 'string' || !path.isAbsolute(envFile)) throw new Error('Model envFile must be an absolute path');
-  let contents;
-  try {
-    contents = readText(envFile);
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-    throw new Error(`Model settings file not found: ${envFile}. Copy .env.example from the skill directory and set CLAUDE_MODEL.`);
-  }
-  const entries = contents.split(/\r?\n/).filter(line => /^\s*(?:export\s+)?CLAUDE_MODEL\s*=/.test(line));
-  if (entries.length !== 1) throw new Error('.env must define CLAUDE_MODEL exactly once');
-  const match = entries[0].match(/^\s*(?:export\s+)?CLAUDE_MODEL\s*=\s*(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^#\s]*))\s*(?:#.*)?$/);
-  const model = match && (match[1] ?? match[2] ?? match[3]);
-  if (!model || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(model)) throw new Error('Invalid or empty CLAUDE_MODEL in .env');
-  return { model, envFile };
+  return { model, configFile };
 }
 
 export function prepare(request, out, env = process.env, taskId = path.basename(path.resolve(out))) {
@@ -209,8 +194,8 @@ export function prepare(request, out, env = process.env, taskId = path.basename(
   const manifest = {
     version: 1, taskId, mode, createdAt: new Date().toISOString(), root, codexHome, writePaths,
     ...(followUp && { parentTaskId: followUp.parentTaskId, parentRun: followUp.parentRun }),
-    authorization: request.authorization, model: modelConfig.model, modelSource: 'env', modelEnvFile: modelConfig.envFile,
-    modelReason: 'Pinned by CLAUDE_MODEL in .env', timeoutSeconds: timeout, packetHash: sha256(packetText),
+    authorization: request.authorization, model: modelConfig.model, modelSource: 'config', modelConfigFile: modelConfig.configFile,
+    modelReason: 'Configured in model-config.json', timeoutSeconds: timeout, packetHash: sha256(packetText),
     files: files.map(({ content, ...rest }) => rest),
     instructions: [...sources.values()].map(({ content, ...rest }) => rest),
     discoveries: [...discoveries.values()],
@@ -250,11 +235,11 @@ export function verifyFreshness(directory) {
 }
 
 export function selectAttempt(manifest, directory, escalate, reason) {
-  if (escalate) throw new Error('Model escalation is disabled; edit CLAUDE_MODEL in .env instead');
+  if (escalate) throw new Error('Model escalation is disabled; edit "model" in model-config.json instead');
   const first = path.join(directory, 'attempt-1');
   if (fs.existsSync(first)) throw new Error('Initial attempt already exists; automatic retries are disabled');
   const config = configuredModel();
-  return { number: 1, model: config.model, modelEnvFile: config.envFile, reason: 'Pinned by CLAUDE_MODEL in .env' };
+  return { number: 1, model: config.model, modelConfigFile: config.configFile, reason: 'Configured in model-config.json' };
 }
 
 export function findClaude(explicit, env = process.env) {

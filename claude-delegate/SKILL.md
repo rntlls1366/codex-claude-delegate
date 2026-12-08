@@ -29,7 +29,7 @@ description: Delegate scoped implementation or code review to the user's Claude 
 
 ## 실행과 회수
 
-이 파일을 기준으로 실행기를 찾는다. 기본 모델 설정 파일은 설치된 스킬 폴더의 `.env`다. 최초 설치 후 같은 폴더의 `.env.example`을 `.env`로 복사하고 `CLAUDE_MODEL`을 설정한다. 실행기는 `model-config.json`의 상대 경로를 해당 설정 파일이 있는 폴더를 기준으로 해석한다. 추론 강도는 CLI 기본값을 쓴다. 단일 실행이나 병렬 호출 묶음마다 공식 CLI 업데이트와 버전 확인, 구독 로그인 확인을 한 번 수행한다.
+이 파일을 기준으로 실행기를 찾는다. 작업을 준비하거나 실행할 때 스킬 폴더의 `model-config.json`에서 `model`을 읽는다. 기본 모델은 `opus`다. 추론 강도는 CLI 기본값을 쓴다. 단일 실행이나 병렬 호출 묶음마다 공식 CLI 업데이트와 버전 확인, 구독 로그인 확인을 한 번 수행한다.
 
 ```text
 node <skill>/scripts/claude-review.mjs delegate --request <request.json>

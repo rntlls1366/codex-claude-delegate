@@ -37,7 +37,7 @@ Use `scripts/claude-review.mjs delegate --request <request.json>` as in review m
 
 The runner creates `attempt-1/workspace`, writes the supplied snapshots, and exposes only four local MCP tools: `read_file`, `write_file`, `delete_file`, `run_test`. Built-in shell/file/browser tools, external MCP servers, hooks, skills and additional agents remain disabled. The runner records each tool operation in `tools.jsonl` and saves each test's captured output under `test-logs/`.
 
-Claude may iterate within that one session: edit, test, fix, retest. No automatic retry occurs after timeout/auth/quota failure. Both modes read `CLAUDE_MODEL` from the file specified in `model-config.json`, which defaults to `.env` in the installed skill directory. Request models and model escalation are ignored or rejected. Inspect partial changes and formulate the next scoped task instead of blindly rerunning. Do not recreate jobs to bypass retry policy. After a user-confirmed re-login, a new validation job may be prepared while retaining the failed record.
+Claude may iterate within that one session: edit, test, fix, retest. No automatic retry occurs after timeout/auth/quota failure. Both modes read the `model` field from `model-config.json` in the skill directory. Request models and model escalation are ignored or rejected. Inspect partial changes and formulate the next scoped task instead of blindly rerunning. Do not recreate jobs to bypass retry policy. After a user-confirmed re-login, a new validation job may be prepared while retaining the failed record.
 
 Read all of the following after execution:
 

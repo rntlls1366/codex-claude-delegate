@@ -1,4 +1,4 @@
-import test, { after } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,20 +7,11 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { prepare, verifyFreshness, selectAttempt, checkedEnvironment, buildArguments, findClaude, capture, run, configuredModel, claudeResetAt } from '../claude-delegate/scripts/claude-review.mjs';
 import { executeTool, collectChanges } from '../claude-delegate/scripts/implementation-server.mjs';
 import { codexGauge, readCodexUsage } from '../claude-delegate/scripts/codex-usage.mjs';
 
-const installBase = makeTempDirectory(after);
-const skillDir = path.join(installBase, 'codex', 'skills', 'claude-delegate');
-copySkill(skillDir);
-fs.copyFileSync(path.join(skillDir, '.env.example'), path.join(skillDir, '.env'));
-const runner = path.join(skillDir, 'scripts', 'claude-review.mjs');
-const { prepare, verifyFreshness, selectAttempt, checkedEnvironment, buildArguments, findClaude, capture, run, configuredModel, claudeResetAt } = await import(pathToFileURL(runner).href);
-
-function copySkill(destination) {
-  const source = fileURLToPath(new URL('../claude-delegate', import.meta.url));
-  fs.cpSync(source, destination, { recursive: true, filter: file => path.basename(file).toLowerCase() !== '.env' });
-}
+const runner = fileURLToPath(new URL('../claude-delegate/scripts/claude-review.mjs', import.meta.url));
 
 test('Codex gauge uses the Codex five-hour bucket and distinguishes zero from unavailable', () => {
   const short = { usedPercent: 0, windowDurationMins: 300, resetsAt: 1800000000 };
@@ -56,19 +47,14 @@ test('Codex gauge initializes stdio and only requests account rate limits', asyn
   assert.equal((await readCodexUsage(process.execPath, [server])).usedPercentage, 32);
 });
 
-function makeTempDirectory(cleanup) {
+function fixture(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-test-'));
-  cleanup(() => {
+  t.after(() => {
     const resolved = fs.realpathSync(base);
     assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));
     assert(path.basename(resolved).startsWith('delegate-test-'));
     fs.rmSync(resolved, { recursive: true, force: true });
   });
-  return base;
-}
-
-function fixture(t) {
-  const base = makeTempDirectory(callback => t.after(callback));
   const root = path.join(base, 'repo'), home = path.join(base, 'codex');
   fs.mkdirSync(path.join(root, 'src'), { recursive: true });
   fs.mkdirSync(path.join(root, 'other'));
@@ -166,58 +152,53 @@ test('rejects altered packet and oversized bundles instead of truncating', t => 
   assert(!fs.existsSync(path.join(f.base, 'large')));
 });
 
-test('central env overrides request and saved models and prohibits escalation', t => {
+test('model config overrides request and saved models and prohibits escalation', t => {
   const f = fixture(t);
   f.request.modelSource = 'user';
   const manifest = prepare(f.request, f.out, f.env);
   assert.equal(manifest.model, configuredModel().model);
-  assert.equal(manifest.modelSource, 'env');
+  assert.equal(manifest.modelSource, 'config');
   assert.equal(selectAttempt({ ...manifest, model: 'obsolete-model' }, f.out, false).model, configuredModel().model);
   assert.throws(() => selectAttempt(manifest, f.out, true, 'Issue'), /escalation is disabled/);
   fs.mkdirSync(path.join(f.out, 'attempt-1'));
   assert.throws(() => selectAttempt(manifest, f.out, false), /already exists/);
 });
 
-test('env model parser supports quotes/comments and fails closed without leaking other values', t => {
+test('model config accepts aliases and full IDs and rejects invalid settings', t => {
   const f = fixture(t);
-  const envFile = path.join(f.base, '.env');
-  for (const value of ['CLAUDE_MODEL=opus', 'export CLAUDE_MODEL="claude-sonnet-4-6" # pin', "CLAUDE_MODEL='sonnet'"]) {
-    fs.writeFileSync(envFile, `OTHER_SECRET=do-not-import\n${value}\n`);
-    assert(configuredModel(envFile).model);
-    assert.equal(process.env.OTHER_SECRET, undefined);
+  const configFile = path.join(f.base, 'model-config.json');
+  for (const model of ['opus', 'claude-sonnet-4-6', 'sonnet']) {
+    fs.writeFileSync(configFile, JSON.stringify({ model }));
+    assert.deepEqual(configuredModel(configFile), { model, configFile });
   }
-  fs.writeFileSync(envFile, 'CLAUDE_MODEL=sonnet');
-  assert.equal(configuredModel(envFile).model, 'sonnet');
-  fs.writeFileSync(envFile, 'CLAUDE_MODEL=opus');
-  assert.equal(configuredModel(envFile).model, 'opus');
-  for (const invalid of ['', 'CLAUDE_MODEL=', 'CLAUDE_MODEL=sonnet\nCLAUDE_MODEL=opus', 'CLAUDE_MODEL=$(whoami)', 'CLAUDE_MODEL="unterminated']) {
-    fs.writeFileSync(envFile, invalid);
-    assert.throws(() => configuredModel(envFile));
+  for (const invalid of ['', '{}', 'null', '{"model":123}', '{"model":""}', '{"model":"$(whoami)"}']) {
+    fs.writeFileSync(configFile, invalid);
+    assert.throws(() => configuredModel(configFile));
   }
-  fs.unlinkSync(envFile);
-  assert.throws(() => configuredModel(envFile));
+  fs.unlinkSync(configFile);
+  assert.throws(() => configuredModel(configFile), { code: 'ENOENT' });
 });
 
-test('a freshly installed skill reads its own .env from a different working directory', async t => {
+test('a freshly installed skill works as shipped and rereads model changes at execution', async t => {
   const f = fixture(t);
   const installedSkill = path.join(f.home, 'skills', 'claude-delegate');
-  copySkill(installedSkill);
-  fs.writeFileSync(path.join(f.root, '.env'), 'CLAUDE_MODEL=sonnet\n');
-  const args = [path.join(installedSkill, 'scripts', 'claude-review.mjs'), 'prepare', '--request', '-', '--out', f.out];
+  fs.cpSync(fileURLToPath(new URL('../claude-delegate', import.meta.url)), installedSkill, { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'model-config.json'), '{"model":"sonnet"}\n');
+  const installedRunner = path.join(installedSkill, 'scripts', 'claude-review.mjs');
+  const args = [installedRunner, 'prepare', '--request', '-', '--out', f.out];
   const options = { cwd: f.root, env: { ...process.env, ...f.env } };
-  const request = JSON.stringify(f.request);
-
-  const missing = await capture(process.execPath, args, options, request, 10000);
-  assert.equal(missing.code, 1);
-  assert.match(missing.stderr, /Copy \.env\.example from the skill directory and set CLAUDE_MODEL/);
-  assert(!fs.existsSync(f.out));
-
-  const settings = path.join(installedSkill, '.env');
-  fs.copyFileSync(path.join(installedSkill, '.env.example'), settings);
-  const prepared = await capture(process.execPath, args, options, request, 10000);
+  const prepared = await capture(process.execPath, args, options, JSON.stringify(f.request), 10000);
   assert.equal(prepared.code, 0, prepared.stderr);
   assert.equal(JSON.parse(prepared.stdout).model, 'opus');
-  assert.equal(verifyFreshness(f.out).manifest.modelEnvFile, settings);
+  const configFile = path.join(installedSkill, 'model-config.json');
+  const { manifest } = verifyFreshness(f.out);
+  assert.equal(manifest.modelConfigFile, configFile);
+
+  fs.writeFileSync(configFile, '{"model":"claude-sonnet-4-6"}\n');
+  const installed = await import(pathToFileURL(installedRunner).href);
+  const attempt = installed.selectAttempt(manifest, f.out, false);
+  assert.equal(attempt.model, 'claude-sonnet-4-6');
+  assert.equal(attempt.modelConfigFile, configFile);
 });
 
 test('rejects credential/provider overrides without disclosing values', () => {
@@ -264,7 +245,7 @@ test('child timeout is bounded and UTF-8 survives split output chunks', async t 
   assert.equal(timed.failure, 'timeout');
 });
 
-test('end-to-end fake CLI uses the env model and blocks escalation', async t => {
+test('end-to-end fake CLI uses the configured model and blocks escalation', async t => {
   const f = fixture(t);
   prepare(f.request, f.out, f.env);
   const cli = path.join(f.base, 'claude.mjs');

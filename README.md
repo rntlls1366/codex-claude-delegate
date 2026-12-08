@@ -12,21 +12,23 @@ Node.js 20 이상과 본인의 Claude 구독에 로그인된 Claude Code CLI가 
    $skill-installer https://github.com/rntlls1366/codex-claude-delegate/tree/main/claude-delegate 스킬을 설치해줘.
    ```
 
-2. 설치된 `claude-delegate` 폴더에서 `.env.example`을 같은 폴더에 `.env`로 복사합니다. 기본 위치는 `~/.codex/skills/claude-delegate`입니다. `CODEX_HOME`을 지정했다면 그 아래의 `skills/claude-delegate`에 설치됩니다. `.env`에 사용할 모델을 적습니다. 예시 파일의 기본값은 `opus`입니다.
-
-   ```dotenv
-   CLAUDE_MODEL=opus
-   ```
-
-3. 새 Codex 채팅에서 아래처럼 요청합니다.
+2. 새 Codex 채팅에서 아래처럼 요청합니다. 기본 모델은 `opus`입니다.
 
    ```text
    $claude-delegate 이번 변경을 Claude에게 리뷰시켜줘.
    ```
 
-모델을 바꾸려면 설치된 스킬 폴더의 `.env`를 편집합니다. 실행기는 작업을 준비할 때와 실행할 때 `CLAUDE_MODEL`을 각각 읽습니다. 단일 실행이나 병렬 호출 묶음마다 `claude update`를 한 번 실행하고 버전과 구독 로그인을 확인합니다. 추론 강도는 CLI 기본값을 따릅니다.
+## 모델 설정
 
-저장소를 내려받아 아래 명령 예시를 직접 실행할 때도 `claude-delegate/.env.example`을 `claude-delegate/.env`로 복사합니다.
+모델을 바꾸려면 설치된 스킬 폴더의 `model-config.json`에서 `model`을 편집합니다. 기본 설치 경로는 `~/.codex/skills/claude-delegate`이며, `CODEX_HOME`을 지정했다면 그 아래의 `skills/claude-delegate`에 설치됩니다. 저장소에서 스크립트를 직접 실행한다면 [저장소의 설정 파일](claude-delegate/model-config.json)을 편집합니다.
+
+```json
+{
+  "model": "opus"
+}
+```
+
+모델 별칭이나 전체 모델 ID를 사용할 수 있습니다. 실행기는 작업을 준비할 때와 실행할 때 설정을 각각 읽습니다. 단일 실행이나 병렬 호출 묶음마다 `claude update`를 한 번 실행하고 버전과 구독 로그인을 확인합니다. 추론 강도는 CLI 기본값을 따릅니다.
 
 ## 동작
 
