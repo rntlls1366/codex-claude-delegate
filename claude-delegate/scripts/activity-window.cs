@@ -205,6 +205,7 @@ namespace ClaudeDelegate
             menu.Items.Add(themeMenu);
             miniItem.Click += (sender, args) => ToggleMini();
             menu.Items.Add(miniItem);
+            menu.Items.Add("작업 관리 및 이력", null, (sender, args) => OpenJobs());
             menu.Items.Add(new ToolStripSeparator());
             ContextMenuStrip = menu;
             try { ApplyTheme(File.Exists(ThemePath) ? File.ReadAllText(ThemePath).Trim() : "light"); }
@@ -1028,6 +1029,188 @@ namespace ClaudeDelegate
             return value == null || !value.ResetAt.HasValue ? 0 : Math.Max(0L, (value.ResetAt.Value - now + 59) / 60);
         }
 
+        // DataContractJsonSerializer populates the fields from local activity records.
+#pragma warning disable 0649
+        [DataContract]
+        sealed class Job
+        {
+            [DataMember(Name="id")] public string Id;
+            [DataMember(Name="preview")] public string Preview;
+            [DataMember(Name="runnerPid")] public int Pid;
+            [DataMember(Name="childPid")] public int Child;
+            [DataMember(Name="lastActivity")] public long Last;
+            [DataMember(Name="status")] public string Status;
+            [DataMember(Name="category")] public string Category;
+            [DataMember(Name="directory")] public string Folder;
+            [DataMember(Name="nextRun")] public string Next;
+            [DataMember(Name="error")] public string Error;
+            [DataMember(Name="mode")] public string Mode;
+            [DataMember(Name="retries")] public int Retries;
+            [DataMember(Name="url")] public string Url;
+            [DataMember(Name="operation")] public string Operation;
+            public bool Active { get { return Status=="running" || Status=="idle" || Status=="retrying" || Status=="stopping"; } }
+            public bool CanResume { get {
+                return Next == null && (Status=="failed" || Status=="interrupted" || Status=="cancelled" || Status=="partial")
+                    && Category!="auth" && Category!="quota" && Category!="rate_limit"
+                    && (Mode!="design" || (Url!=null && (Operation=="create" || Operation=="resume")))
+                    && !(Status=="interrupted" && Alive(Child)) && Directory.Exists(Folder);
+            } }
+            public string Label { get {
+                if (Next!=null) return "재개됨";
+                switch (Status) {
+                    case "running": return "실행 중";
+                    case "idle": return "무응답 의심";
+                    case "retrying": return "재시도 중";
+                    case "stopping": return "중단 중";
+                    case "cancelled": return "수동 중단";
+                    case "interrupted": return "실행기 중단";
+                    case "failed": return "실패";
+                    case "pending_verification": return "검증 대기";
+                    case "verified": return "검증 완료";
+                    case "rejected": return "검증 실패";
+                    case "blocked": return "보류";
+                    case "partial": return "일부 완료";
+                    case "success": return "완료";
+                    default: return Status;
+                }
+            } }
+            public static bool Alive(int pid) {
+                if (pid<=0) return false;
+                try { using (var p=Process.GetProcessById(pid)) return !p.HasExited; }
+                catch (ArgumentException) { return false; }
+                catch { return true; }
+            }
+        }
+
+#pragma warning restore 0649
+        Form jobs;
+        ListView jobList;
+        readonly Dictionary<string,string> seenJobs = new Dictionary<string,string>();
+        readonly HashSet<string> busyJobs = new HashSet<string>();
+        bool firstScan = true;
+
+        void ScanJobs()
+        {
+            if (!Directory.Exists(directory)) return;
+            var items = new List<Job>();
+            var reader = new DataContractJsonSerializer(typeof(Job));
+            foreach (string file in Directory.EnumerateFiles(directory, "job-*.json"))
+            {
+                try {
+                    Job job;
+                    using (var stream = new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+                        if (stream.Length>65536) continue;
+                        job=(Job)reader.ReadObject(stream);
+                    }
+                    Guid id;
+                    if (job==null || !Guid.TryParseExact(job.Id,"D",out id) || job.Last<1 || job.Last>253402300799999L) continue;
+                    if (job.Active && !Job.Alive(job.Pid)) {
+                        job.Status="interrupted";
+                        job.Error=Job.Alive(job.Child) ? "Claude 프로세스가 아직 실행 중이므로 재개할 수 없습니다." : "실행기가 결과를 저장하기 전에 종료됐습니다.";
+                    }
+                    if (!job.Active && File.GetLastWriteTimeUtc(file)<DateTime.UtcNow.AddDays(-14)) {
+                        File.Delete(file);
+                        seenJobs.Remove(job.Id);
+                        continue;
+                    }
+                    string old;
+                    seenJobs.TryGetValue(job.Id,out old);
+                    if (old!=job.Status && (!firstScan || job.Status=="idle") &&
+                        (job.Status=="idle" || job.Status=="failed" || job.Status=="interrupted" || job.Status=="blocked"))
+                        tray.ShowBalloonTip(5000,"Claude · "+job.Label,job.Preview+" · 작업 관리 및 이력에서 확인하세요.", ToolTipIcon.Warning);
+                    seenJobs[job.Id]=job.Status;
+                    items.Add(job);
+                }
+                catch (IOException) {}
+                catch (UnauthorizedAccessException) {}
+                catch (SerializationException) {}
+            }
+            firstScan=false;
+            if (jobs==null || jobs.IsDisposed) return;
+            items.Sort((a,b)=>a.Active==b.Active ? b.Last.CompareTo(a.Last) : a.Active ? -1 : 1);
+            string selected=jobList.SelectedItems.Count==0 ? "" : jobList.SelectedItems[0].Name;
+            int top=jobList.TopItem==null ? 0 : jobList.TopItem.Index;
+            jobList.BeginUpdate();
+            jobList.Items.Clear();
+            foreach (var job in items) {
+                var local=new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc).AddMilliseconds(job.Last).ToLocalTime();
+                var row=new ListViewItem(new [] { job.Label,local.ToString("MM-dd HH:mm:ss"),job.Mode,job.Category??"",job.Preview });
+                row.Tag=job;
+                row.Name=job.Id;
+                if (job.Status=="idle" || job.Status=="failed" || job.Status=="rejected") row.ForeColor=Color.Firebrick;
+                jobList.Items.Add(row);
+                if (job.Id==selected) row.Selected=true;
+            }
+            jobList.EndUpdate();
+            if (top>0 && top<jobList.Items.Count) jobList.TopItem=jobList.Items[top];
+        }
+
+        void OpenJobs()
+        {
+            if (jobs!=null && !jobs.IsDisposed) { jobs.WindowState=FormWindowState.Normal; jobs.Activate(); return; }
+            jobs=new Form {Text="Claude 작업 관리 및 이력 · 최근 14일",StartPosition=FormStartPosition.CenterScreen,
+                ClientSize=new Size(890,440),MinimumSize=new Size(650,360),Font=SystemFonts.MessageBoxFont};
+            jobList=new ListView {Dock=DockStyle.Fill,View=View.Details,FullRowSelect=true,MultiSelect=false,HideSelection=false};
+            jobList.Columns.Add("상태",105);
+            jobList.Columns.Add("마지막 활동",136);
+            jobList.Columns.Add("유형",100);
+            jobList.Columns.Add("오류 분류",115);
+            jobList.Columns.Add("작업",405);
+            var panel=new FlowLayoutPanel {Dock=DockStyle.Bottom,Height=44,Padding=new Padding(6)};
+            var stop=new Button {Text="작업 중단",Enabled=false,AutoSize=true};
+            var resume=new Button {Text="새 실행으로 재개",Enabled=false,AutoSize=true};
+            var details=new TextBox {Dock=DockStyle.Bottom,Height=86,ReadOnly=true,Multiline=true,ScrollBars=ScrollBars.Vertical};
+            panel.Controls.Add(stop);
+            panel.Controls.Add(resume);
+            panel.Controls.Add(new Label {AutoSize=true,Padding=new Padding(8,6,0,0),Text="5분간 활동이 없으면 경고만 표시합니다."});
+            jobs.Controls.Add(jobList);
+            jobs.Controls.Add(details);
+            jobs.Controls.Add(panel);
+            Func<Job> selected=()=>jobList.SelectedItems.Count==0 ? null : (Job)jobList.SelectedItems[0].Tag;
+            jobList.SelectedIndexChanged+=(s,e)=>{
+                var job=selected();
+                bool available=job!=null && !busyJobs.Contains(job.Id);
+                stop.Enabled=available && job.Active && job.Status!="stopping";
+                resume.Enabled=available && job.CanResume;
+                details.Text=job==null ? "" : job.Preview+" · 재시도 "+job.Retries+"회\r\n"+job.Folder+"\r\n"+(job.Next??job.Error??job.Url??"");
+            };
+            stop.Click+=(s,e)=>ControlJob(selected(),false);
+            resume.Click+=(s,e)=>ControlJob(selected(),true);
+            if (!IsHandleCreated) CreateHandle();
+            jobs.Show();
+            ScanJobs();
+        }
+
+        void ControlJob(Job job, bool resume)
+        {
+            if (job==null || busyJobs.Contains(job.Id)) return;
+            string question=resume ? "기존 범위와 작업 사본을 사용해 Claude에 다시 위임할까요? 사용량이 발생합니다." : "선택한 Claude 작업을 중단할까요?";
+            if (MessageBox.Show(jobs,job.Preview+"\n"+job.Folder+"\n\n"+question,"Claude",MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
+            busyJobs.Add(job.Id);
+            var scripts=AppDomain.CurrentDomain.BaseDirectory;
+            var node=Environment.GetEnvironmentVariable("CLAUDE_DELEGATE_NODE")??"node.exe";
+            var info=new ProcessStartInfo(node,"\""+Path.Combine(scripts,"claude-review.mjs")+"\" tray-"+(resume?"recover ":"stop ")+job.Id) {
+                WorkingDirectory=scripts,UseShellExecute=false,CreateNoWindow=true,RedirectStandardError=true,RedirectStandardOutput=true,
+                StandardErrorEncoding=Encoding.UTF8
+            };
+            Task.Run(()=>{
+                string error=null;
+                try {
+                    using (var process=Process.Start(info)) {
+                        process.BeginOutputReadLine();
+                        string log=process.StandardError.ReadToEnd();
+                        process.WaitForExit();
+                        if (process.ExitCode!=0) error=log.Length>600 ? log.Substring(log.Length-600) : log;
+                    }
+                } catch (Exception ex) { error=ex.Message; }
+                if (!IsDisposed && IsHandleCreated) BeginInvoke((Action)(()=>{
+                    busyJobs.Remove(job.Id);
+                    if (error!=null) MessageBox.Show("작업 상태를 확인하세요.\n"+error,"Claude");
+                }));
+            });
+        }
+
         void RefreshActivity()
         {
             var now = DateTime.UtcNow;
@@ -1040,6 +1223,7 @@ namespace ClaudeDelegate
                 try
                 {
                     rows = ReadActivity(now);
+                    ScanJobs();
                     nextScan = now.AddSeconds(rows.Count == 0 ? 10 : 2);
                 }
                 catch (IOException) { nextScan = now; }

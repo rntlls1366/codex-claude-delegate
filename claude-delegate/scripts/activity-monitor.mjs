@@ -66,9 +66,9 @@ export function openActivityRecord(directory, chatId, title, count) {
       let started = false;
       return {
         spawned(child, instruction) {
+          if (!started) state.queued -= 1;
           started = true;
           const session = { id: randomUUID(), startedAt: Date.now(), preview: instructionPreview(instruction) };
-          state.queued -= 1;
           state.sessions.push(session);
           refresh();
           child.once('close', () => {

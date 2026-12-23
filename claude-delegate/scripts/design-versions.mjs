@@ -116,7 +116,7 @@ export function designPlan(request, cwd) {
   if (board && !Object.hasOwn(parent.files, board)) throw Error('Unknown artboard');
   const resume = resumeRun && json(path.join(requireRun(resumeRun), 'result.json'));
   if (resume) {
-    if (!['blocked','failed','running'].includes(resume.status) || resume.snapshotHash ||
+    if (!['blocked','failed','running','cancelled'].includes(resume.status) || resume.snapshotHash ||
         (resume.operation && !['create','resume'].includes(resume.operation)))
       throw Error('Resume only an unfinished creation');
     if (resume.status === 'running') {

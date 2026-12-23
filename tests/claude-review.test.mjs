@@ -14,7 +14,11 @@ import { usageDecision, designOutcome, prepare, verifyFreshness, selectAttempt, 
 import { executeTool, collectChanges } from '../claude-delegate/scripts/implementation-server.mjs';
 import { codexGauge, readCodexUsage } from '../claude-delegate/scripts/codex-usage.mjs';
 import { openActivityRecord } from '../claude-delegate/scripts/activity-monitor.mjs';
+import { recover } from '../claude-delegate/scripts/claude-review.mjs';
+import { supervise, current, idleMs, classify } from '../claude-delegate/scripts/supervision.mjs';
 
+// Mock delegations must not start the user's tray or publish test jobs to it.
+delete process.env.CODEX_THREAD_ID;
 const runner = fileURLToPath(new URL('../claude-delegate/scripts/claude-review.mjs', import.meta.url));
 
 test('activity publishes the prompt prefix and spawn time of each live worker', t => {
@@ -100,7 +104,7 @@ function fixture(t) {
   fs.writeFileSync(path.join(root, 'src', 'AGENTS.override.md'), 'Scoped override');
   fs.writeFileSync(path.join(root, 'src', 'a.js'), 'export const value = 1;');
   fs.writeFileSync(path.join(root, 'other', 'b.js'), 'export const other = 2;');
-  const request = { root, files: ['src/a.js', 'other/b.js'], task: 'Review', conversationInstructions: 'Review only, follow scope', authorization: 'Claude에게 검토시켜줘', model: 'sonnet', modelSource: 'codex', modelReason: 'Bounded review', fallbackNames: [], timeoutSeconds: 10 };
+  const request = { root, files: ['src/a.js', 'other/b.js'], task: 'Review', conversationInstructions: 'Review only, follow scope', authorization: 'Claude에게 검토시켜줘', model: 'sonnet', modelSource: 'codex', modelReason: 'Bounded review', fallbackNames: [] };
   return { base, root, home, request, out: path.join(base, 'job'), env: { CODEX_HOME: home, CODEX_THREAD_ID: '' } };
 }
 
@@ -271,6 +275,15 @@ test('native discovery and spawning do not interpret shell syntax', async t => {
   assert.equal(result.code, 0);
   assert.equal(result.stdout.trim(), '$(whoami); `echo bad`');
   assert.throws(() => findClaude(path.join(f.base, 'fake.cmd'), {}), /Shell shims/);
+});
+
+test('delegation ignores legacy time limits and can wait without a timer', async t => {
+  const f = fixture(t);
+  const manifest = prepare({ ...f.request, timeoutSeconds: 1 }, f.out, f.env);
+  assert.equal(Object.hasOwn(manifest, 'timeoutSeconds'), false);
+  const result = await capture(process.execPath, ['-e', 'setTimeout(() => console.log("done"), 100)'], { cwd: f.base }, '', null);
+  assert.equal(result.failure, null);
+  assert.equal(result.stdout.trim(), 'done');
 });
 
 test('child timeout is bounded and UTF-8 survives split output chunks', async t => {
@@ -641,6 +654,20 @@ function orchestrationFixture(t, modelScript) {
   return { ...f, runner, cli, log, options, invoke, batchArgs, implementation };
 }
 
+test('design verification publishes the matching snapshot verdict to supervision', async t => {
+  const f = orchestrationFixture(t,'');
+  fs.mkdirSync(f.out);
+  const monitor = supervise(f.out,'design','test');
+  monitor.finish({status:'pending_verification'});
+  const design = {version:'v1',url:'https://claude.ai/artifact/test'};
+  const data = JSON.stringify(design);
+  fs.writeFileSync(path.join(f.out,'snapshot.json'),data);
+  fs.writeFileSync(path.join(f.out,'result.json'),JSON.stringify({...design,snapshotHash:createHash('sha256').update(data).digest('hex')}));
+  const result = await f.invoke(['design-verify','--run',f.out,'--request','-'],{version:'v1',status:'verified',evidence:'fixture'});
+  assert.equal(result.code,0,result.stderr);
+  assert.equal(current(f.out).status,'verified');
+});
+
 test('verification requires an explicit verdict and preserves earlier decisions in order', async t => {
   const f = orchestrationFixture(t, `
     finish({structured_output:{outcome:'already_satisfied',evidence:'The export already matches.'}});
@@ -650,6 +677,13 @@ test('verification requires an explicit verdict and preserves earlier decisions 
   const batch = JSON.parse(output.stdout);
   assert.equal(batch.status, 'pending_verification');
   const [{ directory }] = batch.results;
+  // Simulate a tray record without launching the user's actual viewer.
+  f.options.env.LOCALAPPDATA = f.base;
+  const file = path.join(directory,'supervision.json');
+  const state = JSON.parse(fs.readFileSync(file));
+  state.chatId = state.id;
+  fs.writeFileSync(file, JSON.stringify(state));
+  const tray = () => JSON.parse(fs.readFileSync(path.join(f.base,'ClaudeDelegate','activity','job-'+state.id+'.json')));
   const verify = payload => f.invoke(['verify', '--run', directory, '--request', '-'], payload);
   const status = async () => JSON.parse((await f.invoke(['status', batch.directory])).stdout);
 
@@ -661,11 +695,14 @@ test('verification requires an explicit verdict and preserves earlier decisions 
   assert.equal((await status()).status, 'pending_verification');
   const accepted = await verify({ status: 'verified', evidence: 'Initial acceptance check passed.' });
   assert.equal(accepted.code, 0, accepted.stderr);
+  assert.equal(tray().status,'verified');
   assert.equal((await status()).status, 'success');
 
   const rejected = await verify({ status: 'rejected', evidence: 'Project verification found a failure.' });
   assert.equal(rejected.code, 1);
   const verdict = JSON.parse(rejected.stdout);
+  assert.equal(tray().status,'rejected');
+  assert.equal(tray().error,verdict.evidence);
   assert.equal(verdict.status, 'rejected');
   const snapshot = await status();
   assert.equal(snapshot.status, 'failed');
@@ -681,7 +718,16 @@ test('verification requires an explicit verdict and preserves earlier decisions 
   assert.equal(new Set(written).size, 2);
   const history = fs.readdirSync(path.dirname(verdict.verificationFile)).sort();
   assert.deepEqual(history, ['1.json', '2.json', '3.json', '4.json']);
+  assert.equal(path.basename(tray().verificationFile),'4.json');
+  assert.equal(tray().error,null);
   assert.equal(path.basename((await status()).results[0].verificationFile), '4.json');
+  fs.writeFileSync(file, JSON.stringify(state));
+  const single = async () => JSON.parse((await f.invoke(['status',directory])).stdout);
+  assert.equal((await single()).status,'verified');
+  assert.equal(JSON.parse(fs.readFileSync(file)).status,'verified');
+  fs.appendFileSync(path.join(directory,'attempt-1','changes.json'),' ');
+  assert.equal((await single()).status,'pending_verification');
+  assert.equal(tray().status,'pending_verification');
 });
 
 test('review reports distinguish complete zero findings, incomplete reviews, and blockers', async t => {
@@ -871,6 +917,75 @@ test('account rejection stops queued work and lets an already-running worker fin
   assert(!fs.readFileSync(f.log, 'utf8').includes('task:queued'));
 });
 
+test('idle alert waits indefinitely and clears on real progress', async t => {
+  const f = fixture(t);
+  fs.mkdirSync(f.out);
+  const watcher = supervise(f.out,'review','wait');
+  const worker = new EventEmitter();
+  worker.pid = process.pid;
+  watcher.spawned(worker);
+  watcher.state.lastActivity -= idleMs + 100;
+  assert.equal(watcher.stopped(),false);
+  assert.equal(current(f.out).status,'idle');
+  watcher.progress();
+  watcher.stopped();
+  assert.equal(current(f.out).status,'running');
+  worker.emit('close');
+  watcher.finish({status:'success'});
+  assert.equal(classify({signal:'SIGTERM'},null),'process');
+  assert.equal(classify({stderr:'ECONNRESET'},{api_error_status:401}),'auth');
+  assert.equal(classify({stderr:'ECONNRESET'},null,{kind:'rate_limit'}),'rate_limit');
+});
+
+test('only an early transient failure retries once and preserves both streams', async t => {
+  const f = orchestrationFixture(t, `
+    if (!process.argv.includes('stream-json')) process.exit(4);
+    if (packet.task==='started') console.log(JSON.stringify({type:'assistant',message:'working'}));
+    if (packet.task==='retry' && fs.readFileSync(logFile,'utf8').split('task:retry').length>2)
+      finish({structured_output:{outcome:'reviewed',evidence:'ok',findings:[]}});
+    else finish({is_error:true,api_error_status:503});
+  `);
+  const requests = ['retry','started','repeat'].map(id=>({id, request:{...f.request, task:id}}));
+  const result = JSON.parse((await f.invoke(f.batchArgs,{requests})).stdout);
+  assert.deepEqual(result.results.map(r=>r.retries),[1,0,1]);
+  assert.deepEqual(result.unfinished,['started','repeat']);
+  assert.equal(result.results[1].category,'service');
+  for (const i of [0,1]) assert(fs.existsSync(path.join(result.results[0].directory,'attempt-1','stream-'+i+'.jsonl')));
+});
+
+test('stop preserves edits, recovery validates originals and carries changes to a separate run', async t => {
+  const f = orchestrationFixture(t, `
+    const config=JSON.parse(process.argv.filter((x,i)=>process.argv[i-1]==='--mcp-config').at(-1));
+    const info=JSON.parse(fs.readFileSync(config.mcpServers.implementation.args[1]));
+    const target=info.workspace+'/src/a.js';
+    if (fs.readFileSync(target,'utf8')!=='partial edit') {
+      fs.writeFileSync(target,'partial edit');
+      console.log(JSON.stringify({type:'assistant',message:{content:[{type:'text',text:'edited'},{type:'thinking',thinking:'private'}]}}));
+      await setTimeout(9000);
+    } else finish({structured_output:{outcome:'implemented',evidence:'Recovered edits',requestedFiles:[]}});
+  `);
+  const active = f.invoke(['delegate','--request','-','--out',f.out,'--claude',f.cli],f.implementation);
+  const journal = path.join(f.out,'attempt-1','stream-0.jsonl');
+  for (let end=Date.now()+6000; !fs.existsSync(journal); await delay(30)) assert(Date.now()<end);
+  assert.equal((await f.invoke(['stop',f.out])).code,0);
+  const stopped = JSON.parse((await active).stdout);
+  assert.equal(stopped.status,'cancelled');
+  assert.equal(stopped.category,'cancelled');
+  assert.equal(stopped.implementation.changedFiles.length,1);
+  const original = path.join(f.root,'src','a.js');
+  const before = fs.readFileSync(original);
+  fs.writeFileSync(original,'changed');
+  await assert.rejects(recover(f.out,f.cli),/Source changed/);
+  fs.writeFileSync(original,before);
+  const resumed = await recover(f.out,f.cli);
+  assert.equal(resumed.status,'pending_verification',resumed.error);
+  assert.equal(resumed.recoveredFrom,f.out);
+  assert.equal(JSON.parse(verifyFreshness(resumed.directory).packetText).priorUntrustedAssistantText,'edited');
+  assert.deepEqual(fs.readFileSync(original),before);
+  assert.equal(current(f.out).nextRun,resumed.directory);
+  await assert.rejects(recover(f.out,f.cli),/Already resumed/);
+});
+
 test('batch status distinguishes a live runner from an interrupted task and never-started work', async t => {
   const f = orchestrationFixture(t, `
     if (packet.task === 'wait') {
@@ -906,6 +1021,9 @@ test('batch status distinguishes a live runner from an interrupted task and neve
     assert.equal(output.code, 0, output.stderr);
     const interrupted = JSON.parse(output.stdout);
     assert.equal(interrupted.status, 'interrupted');
+    const orphan = JSON.parse((await f.invoke(['status',interrupted.results[1].directory])).stdout);
+    assert.equal(orphan.status,'interrupted');
+    assert.deepEqual(interrupted.unfinished,['wait','queued']);
     assert.deepEqual(interrupted.results.map(task => task.status), ['success', 'interrupted', 'queued']);
     assert.equal(JSON.parse(fs.readFileSync(interrupted.results[0].resultFile, 'utf8')).review, 'Review complete');
     assert(interrupted.results[1].resultFile);
