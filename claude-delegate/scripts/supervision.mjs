@@ -1,3 +1,4 @@
+import { activitySummary } from './activity-monitor.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -42,6 +43,7 @@ export function current(directory) {
     const result = fs.existsSync(file) && read(file);
     state.status = result?.status && result.status !== 'running' ? result.status : 'interrupted';
     state.error = result?.error || (state.status === 'interrupted' ? 'Runner exited before completion' : null);
+    if (state.status !== 'interrupted') Object.assign(state, activitySummary(result), { category: result.category });
     state.orphan = alive(state.childPid);
   }
   return state;
@@ -130,7 +132,7 @@ export function supervise(directory, mode, task) {
         (result.error ? (result.cliStatus === 'success' ? 'validation' : classify({stderr:result.error}, null, null)) : null);
       Object.assign(result, { category, retries:state.retries, lastActivity:state.lastActivity,
         unfinished:complete(result.status) ? [] : [result.taskId || state.preview] });
-      Object.assign(state,{ status: result.status, category, error:result.error?.slice(0,500),
+      Object.assign(state, activitySummary(result), { status: result.status, category, error:result.error?.slice(0,500),
         finishedAt:Date.now(), url:result.url, operation:result.operation });
       try { save(); } catch (error) { console.error('Could not save supervision status:', error.message); }
     }

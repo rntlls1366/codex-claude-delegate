@@ -886,7 +886,7 @@ test('batch refuses normalized write collisions before starting Claude even with
   assert(!fs.existsSync(f.log));
 });
 
-test('account rejection stops queued work and lets an already-running worker finish', async t => {
+test('C10 account rejection stops queued work and lets an already-running worker finish', async t => {
   const f = orchestrationFixture(t, `
     if (packet.task === 'rejected') {
       const until = Date.now() + 5000;
@@ -937,7 +937,7 @@ test('idle alert waits indefinitely and clears on real progress', async t => {
   assert.equal(classify({stderr:'ECONNRESET'},null,{kind:'rate_limit'}),'rate_limit');
 });
 
-test('only an early transient failure retries once and preserves both streams', async t => {
+test('C09 only an early transient failure retries once and preserves both streams', async t => {
   const f = orchestrationFixture(t, `
     if (!process.argv.includes('stream-json')) process.exit(4);
     if (packet.task==='started') console.log(JSON.stringify({type:'assistant',message:'working'}));
@@ -1229,7 +1229,7 @@ test('design requires a private artboard upload to the intended canvas', () => {
   assert.equal(designOutcome([...events, upload]).status, 'blocked');
 });
 
-test('quota pauses queued work and asks for a decision without treating every 429 as exhaustion', async t => {
+test('C10 quota pauses queued work and asks for a decision without treating every 429 as exhaustion', async t => {
   const f = orchestrationFixture(t, "finish({is_error:true,api_error_status:429,result:\"You've hit your 5-hour limit · resets 6pm (Asia/Seoul)\"});");
   const requests = ['first','pending'].map(id=>({ id, request:{...f.request, task:id} }));
   const output = await f.invoke([...f.batchArgs,'--concurrency','1','--out',f.out], {requests});
@@ -1367,4 +1367,90 @@ test('versioned design keeps edits, checks counts and hands only the approved bo
   fs.appendFileSync(path.join(out,'design-source.html'),'changed');
   assert.throws(()=>verifyFreshness(out),/design has changed/);
   await assert.rejects(executeTool(config,'read_design',{}),/design has changed/);
+});
+
+test('C01-C08 implementation requests, conflicts and hard failures retain independent evidence', async t => {
+  const server = new URL('../claude-delegate/scripts/implementation-server.mjs', import.meta.url).href;
+  const f = orchestrationFixture(t, `
+    const { executeTool } = await import(${JSON.stringify(server)});
+    const mcp = JSON.parse(process.argv[process.argv.indexOf('--mcp-config') + 1]);
+    const config = JSON.parse(fs.readFileSync(mcp.mcpServers.implementation.args[1], 'utf8'));
+    const schema = JSON.parse(process.argv[process.argv.indexOf('--json-schema') + 1]);
+    if (!schema.required.includes('followUpActions') || !schema.required.includes('warnings')) process.exit(2);
+    const id = packet.task;
+    if (id !== 'C04') for (const file of config.allowedFiles)
+      await executeTool(config, 'write_file', {path:file,content:'edited'});
+    if (id === 'C08') fs.writeFileSync(config.workspace + '/outside.txt', 'invalid');
+    if (id === 'C06') await executeTool(config, 'run_test', {id:'required'});
+    const outcome = id === 'C03' ? 'partial' : id === 'C04' ? 'blocked' : 'implemented';
+    const requestedFiles = ['C03','C04','C06','C07','C08'].includes(id) ? [{path:'src/input.js',reason:'Check input'}] : [];
+    const action = (type,path) => ({type,path,reason:'Integration',owner:'codex'});
+    const followUpActions = id === 'C01' ? [action('generate_file','project/apps/web/pnpm-lock.yaml')]
+      : id === 'C02' ? [action('optional_reference','spec.md'),action('optional_reference','docs.md')]
+      : id === 'C05' ? [action('run_test','')] : [];
+    finish({structured_output:{outcome,evidence:id,requestedFiles,
+      ...(id === 'C07' ? {} : {followUpActions,warnings:id === 'C02' ? ['Optional'] : []})}});
+  `);
+  const requests = Array.from({length:8}, (_,i) => {
+    const id = 'C0' + (i+1);
+    const files = Array.from({length:i ? 1 : 17}, (_,n) => id + '-' + n + '.js');
+    const tests = i === 5 ? [{id:'required',command:process.execPath,args:['-e','process.exit(1)']}] : [];
+    return {id, request:{...f.implementation,task:id,files,allowedFiles:files,tests}};
+  });
+  const output = await f.invoke(f.batchArgs,{requests});
+  assert.equal(output.code,1,output.stderr);
+  const batch = JSON.parse(output.stdout);
+  const tasks = batch.results;
+  assert.deepEqual(tasks.map(t=>t.status),['pending_verification','pending_verification','partial','blocked',
+    'pending_verification','failed','needs_assessment','failed']);
+  assert(tasks.every(t=>t.cliStatus === 'success' && t.integrated === false));
+  assert.equal(batch.followUpCount,4);
+  assert.deepEqual(batch.failureCounts,{partial:1,blocked:1,required_test:1,report_conflict:1,workspace_validation:1});
+  const detail = i => JSON.parse(fs.readFileSync(tasks[i].resultFile));
+  assert.equal(detail(0).implementation.changedFiles.length,17);
+  assert.equal(tasks[0].followUpActions[0].path,'project/apps/web/pnpm-lock.yaml');
+  assert.deepEqual(tasks[1].warnings,['Optional']);
+  assert.equal(tasks[4].followUpActions[0].type,'run_test');
+  for (const i of [5,6,7]) assert.deepEqual(tasks[i].warnings,['REPORT_CONFLICT']);
+  assert.equal(detail(6).rawReport.outcome,'implemented');
+  for (const i of [2,5,6]) assert.equal(JSON.parse(fs.readFileSync(detail(i).implementation.changesFile)).length,1);
+  const status = async directory => JSON.parse((await f.invoke(['status',directory])).stdout);
+  assert.equal((await status(tasks[0].directory)).followUpCount,1);
+  assert.equal((await status(tasks[6].directory)).warning,'REPORT_CONFLICT');
+  const verify = (i,extra) => f.invoke(['verify','--run',tasks[i].directory,'--request','-'],
+    {status:'verified',evidence:'Project checks passed',...extra});
+  const assessment = {nonBlockingFiles:['src/input.js'],assessment:'Optional reference only'};
+  for (const i of [2,3,5,7]) assert.equal((await verify(i,assessment)).code,1);
+  assert.equal((await verify(6,{})).code,1);
+  assert.equal((await verify(6,{...assessment,nonBlockingFiles:[]})).code,1);
+  assert.equal((await verify(6,assessment)).code,0);
+  const updated = await status(batch.directory);
+  assert.equal(updated.results[6].status,'verified');
+  assert.equal((await status(tasks[6].directory)).status,'verified');
+  fs.appendFileSync(detail(6).implementation.changesFile,' ');
+  assert.equal((await status(tasks[6].directory)).status,'needs_assessment');
+  assert.equal((await status(batch.directory)).results[6].status,'needs_assessment');
+  assert.equal(updated.failureCounts.report_conflict,undefined);
+  const child = {...f.implementation,parentTaskId:'C02',parentRun:tasks[1].directory,handoff:'Check docs only',followUpIndexes:[1]};
+  const out = path.join(f.base,'selected');
+  prepare(child,out,f.env);
+  assert.deepEqual(JSON.parse(verifyFreshness(out).packetText).selectedActions,[tasks[1].followUpActions[1]]);
+  assert.throws(()=>prepare({...child,followUpIndexes:[2]},out+'bad',f.env),/followUpIndexes/);
+  assert.equal(fs.readFileSync(f.log,'utf8').split('task:').length-1,8);
+});
+
+test('invalid follow-up paths and malformed warnings cannot reach verification', async t => {
+  const f = orchestrationFixture(t, `
+    const action = {type:'generate_file',path:'../outside',reason:'Generate',owner:'codex'};
+    finish({structured_output:{outcome:'already_satisfied',evidence:'Checked',
+      ...(packet.task === 'path' ? {followUpActions:[action]} : {warnings:[null]})}});
+  `);
+  const requests = ['path','warning'].map(id => ({id,request:{...f.implementation,task:id,files:[id],allowedFiles:[id]}}));
+  const output = await f.invoke(f.batchArgs,{requests});
+  assert.equal(output.code,1);
+  const batch = JSON.parse(output.stdout);
+  assert.deepEqual(batch.failureCounts,{invalid_report:2});
+  assert(batch.results.every(task => task.status === 'failed'));
+  assert.match(batch.results[0].error,/relative file path/);
+  assert.match(batch.results[1].error,/warnings/);
 });
