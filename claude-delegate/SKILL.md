@@ -57,7 +57,7 @@ node <skill>/scripts/claude-review.mjs design --request <design.json> [--out <ne
 node <skill>/scripts/claude-review.mjs delegate --request <request.json>
 ```
 
-요청 파일은 버전 관리 밖에 둔다. UTF-8 JSON을 표준 입력으로 보내려면 `--request -`를 쓴다. 기본 작업 디렉터리는 OS 임시 디렉터리 아래에 매번 새로 만들어진다. 실행기는 모델과 디렉터리를 stderr에 알린다. 결과는 작업 디렉터리의 `attempt-1/result.json`에 남는다. 검토의 완료·부분 완료·차단 결과와 구현의 `pending_verification`·`blocked` 결과는 stdout에서도 확인할 수 있다. `partial`과 `blocked`의 종료 코드는 `1`이다. 장시간 실행은 같은 프로세스를 기다린다. 전송 전에 패킷을 점검하려면 아래 두 명령으로 나눠 실행한다.
+요청 파일은 버전 관리 밖에 둔다. UTF-8 JSON을 표준 입력으로 보내려면 `--request -`를 쓴다. 기본 작업 디렉터리는 OS 임시 디렉터리 아래에 매번 새로 만들어진다. 실행기는 모델과 디렉터리를 stderr에 알린다. 결과는 작업 디렉터리의 `attempt-1/result.json`에 남는다. 검토의 완료·부분 완료·차단 결과와 구현의 `pending_verification`·`partial`·`blocked`·`needs_assessment` 결과는 stdout에서도 확인할 수 있다. `partial`, `blocked`, `needs_assessment`의 종료 코드는 `1`이다. 장시간 실행은 같은 프로세스를 기다린다. 전송 전에 패킷을 점검하려면 아래 두 명령으로 나눠 실행한다.
 
 ```text
 node <skill>/scripts/claude-review.mjs prepare --request <request.json> --out <new-run-directory>
@@ -87,14 +87,25 @@ node <skill>/scripts/claude-review.mjs status <batch-directory>
 
 배치 디렉터리의 `result.json`은 첫 모델 호출 전에 작업 ID와 디렉터리를 기록하고 진행에 따라 갱신된다. 실행 중이나 실행기가 종료된 뒤 `status`로 상태를 조회하고 각 `resultFile`에서 결과를 회수한다. 실행기가 중간에 종료되면 최종 기록이 있는 작업은 복구하고, 결과가 끊긴 작업은 `interrupted`, 시작하지 않은 작업은 `queued`로 표시한다. `status`는 조회만 수행한다. Codex가 회수한 기록을 검토한 뒤 필요한 작업만 새로 위임한다.
 
-공통 CLI 확인이 실패하면 대기 작업을 `blocked`로 기록한다. 실행 중에 CLI가 인증 오류 `401` 또는 요청 제한 `429`를 반환하면 대기 작업의 배정을 멈추고 진행 중인 세션의 결과를 기다린다. 개별 테스트 실패나 작업의 `blocked`는 다른 작업과 독립적으로 처리한다. 배치 종료 코드 `0`은 모든 리뷰가 완료됐고 구현은 Codex 검증을 기다리는 상태임을 뜻한다. 종료 코드 `1`에서는 `partial` 또는 `failed` 요약과 각 작업의 사유를 확인한다. 이후 `status` 조회에는 구현 작업의 최신 `verified` 또는 `rejected` 판정이 반영된다. 공통 업데이트 기록은 `update.json`에서 확인한다.
+공통 CLI 확인이 실패하면 대기 작업을 `blocked`로 기록한다. 실행 중에 CLI가 인증 오류 `401` 또는 요청 제한 `429`를 반환하면 대기 작업의 배정을 멈추고 진행 중인 세션의 결과를 기다린다. 개별 테스트 실패나 작업의 `blocked`는 다른 작업과 독립적으로 처리한다. 배치 종료 코드 `0`은 모든 리뷰가 완료됐고 구현은 Codex 검증을 기다리는 상태임을 뜻한다. 종료 코드 `1`에서는 `partial`, `needs_assessment` 또는 `failed` 요약과 각 작업의 사유를 확인한다. 이후 `status` 조회에는 구현 작업의 최신 `verified` 또는 `rejected` 판정이 반영된다. 공통 업데이트 기록은 `update.json`에서 확인한다.
+
+## 구현 판정과 후속 작업
+
+실행 성공 여부는 `cliStatus`, 구현 보고는 `implementation.outcome`, 검증 단계는 `status`로 확인한다. 격리된 결과의 `integrated: false`는 자동 통합되지 않았다는 뜻이다.
+
+- 자동 생성 파일, 선택 자료, 사전에 통합 환경에서 수행하기로 한 테스트는 `followUpActions`에 기록한다. `warnings`도 함께 확인한다. 구현과 필수 테스트가 완료되면 검증 대기로 두고 통합 환경에서 필요한 조치를 수행한다.
+- 범위 부족으로 일부만 끝났으면 `partial`, 필수 자료 부족으로 진행할 수 없으면 `blocked`다. 보존된 변경을 확인하고 미완료 범위만 새로 위임한다.
+- 완료 보고에 필수 자료 요청이 섞이면 `REPORT_CONFLICT` 경고와 함께 `needs_assessment`로 보류한다. `rawReport`, 변경분, 테스트를 대조한다. 필수 자료가 필요하면 후속 위임하고, 모두 선택 사항으로 확인되면 [판정 근거를 포함해 검증](references/implementation.md#codex-verification-and-integration)한다. 자동 재호출하지 않는다.
+- 필수 테스트 실패와 범위 위반은 통합을 차단한다. 변경분과 실패 로그를 확인하고 필요한 수정만 지시한다.
+- 배치의 `failureCounts`는 보류와 차단을 포함한 미완료 사유별 건수이고 `followUpCount`는 보고된 후속 작업 수다. 트레이 작업 이력에서 후속 작업과 경고 건수를 확인한다.
 
 ## 후속 위임
 
-리뷰가 `partial`·`blocked`이거나 구현이 `blocked`이면 결과의 `requestedFiles`를 확인한다. 예를 들어 `[{"path":"src/caller.ts","reason":"파서 반환값을 호출자가 어떻게 처리하는지 확인해야 합니다."}]`는 읽기 자료 요청이다. Codex가 필요성, 전송 범위와 파일 내용을 확인한 뒤 적절한 파일만 다음 요청의 `files`에 추가한다. 쓰기 권한은 별도로 판단한다. 이전 형식의 결과에 이 필드가 없으면 차단 사유를 확인한다.
+리뷰가 `partial`·`blocked`이거나 구현이 `partial`·`blocked`이면 결과의 `requestedFiles`를 확인한다. 예를 들어 `[{"path":"src/caller.ts","reason":"파서 반환값을 호출자가 어떻게 처리하는지 확인해야 합니다."}]`는 읽기 자료 요청이다. Codex가 필요성, 전송 범위와 파일 내용을 확인한 뒤 적절한 파일만 다음 요청의 `files`에 추가한다. 쓰기 권한은 별도로 판단한다. 이전 형식의 결과에 이 필드가 없으면 차단 사유를 확인한다.
 
 후속 `delegate` 또는 `delegate-batch` 요청에는 `parentTaskId`, `parentRun`(이전 작업 디렉터리의 절대 경로), `handoff`를 함께 넣는다. 인계에는 채택한 변경, 검증에서 실패한 테스트와 다음 지시를 적는다. 각 실행은 현재 파일로 작업 사본을 준비하고 결과·테스트를 새로 기록한다.
 
+- **선별 위임**은 새 구현 요청에 `"followUpIndexes":[0,2]`처럼 부모의 `followUpActions`에서 선택한 번호를 0부터 지정한다. 선택 항목만 `selectedActions`로 전달한다. 작업 설명과 완료 조건을 해당 범위로 좁히고 파일과 권한은 별도로 지정한다.
 - **일반 후속 작업**은 기본값인 `"sessionMode":"fresh"`를 사용한다. 선별한 인계와 현재 파일을 새 세션에 전달한다. 추가 자료를 포함하거나 작업 범위가 바뀌면 이 방식을 사용한다.
 - **같은 작업을 여러 차례 보완할 예정**이면 최초 요청에 `"sessionMode":"save"`를 지정한다. Claude CLI가 대화 이력을 로컬에 저장한다. Codex 검증 후 기존 작업 설명은 유지하고 보완 지시를 `handoff`에 넣어 `"sessionMode":"resume"`으로 호출한다. 실행기는 직전 결과의 세션에서 분기해 부모와 병렬 후속 작업의 이력을 보존한다. 계속 이어갈 때는 방금 끝난 작업을 부모로 지정한다.
 - 재개 시 저장소·작업·승인·모델·적용 지침·읽기/쓰기 파일 목록·테스트와 구현 조건이 일치해야 한다. 같은 파일의 내용은 갱신할 수 있다. 이전 실행이 기본 모드였거나 저장된 이력을 사용할 수 없으면 Codex가 결과를 확인한 뒤 `fresh`로 인계한다.

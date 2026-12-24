@@ -1048,6 +1048,12 @@ namespace ClaudeDelegate
             [DataMember(Name="retries")] public int Retries;
             [DataMember(Name="url")] public string Url;
             [DataMember(Name="operation")] public string Operation;
+            [DataMember(Name="followUpCount")] public int FollowUps;
+            [DataMember(Name="warningCount")] public int Warnings;
+            [DataMember(Name="warning")] public string Warning;
+            [DataMember(Name="cliStatus")] public string CliStatus;
+            [DataMember(Name="outcome")] public string Outcome;
+            [DataMember(Name="integrated")] public bool? Integrated;
             public bool Active { get { return Status=="running" || Status=="idle" || Status=="retrying" || Status=="stopping"; } }
             public bool CanResume { get {
                 return Next == null && (Status=="failed" || Status=="interrupted" || Status=="cancelled" || Status=="partial")
@@ -1068,7 +1074,8 @@ namespace ClaudeDelegate
                     case "pending_verification": return "검증 대기";
                     case "verified": return "검증 완료";
                     case "rejected": return "검증 실패";
-                    case "blocked": return "보류";
+                    case "blocked": return "차단";
+                    case "needs_assessment": return "판정 보류";
                     case "partial": return "일부 완료";
                     case "success": return "완료";
                     default: return Status;
@@ -1116,7 +1123,7 @@ namespace ClaudeDelegate
                     string old;
                     seenJobs.TryGetValue(job.Id,out old);
                     if (old!=job.Status && (!firstScan || job.Status=="idle") &&
-                        (job.Status=="idle" || job.Status=="failed" || job.Status=="interrupted" || job.Status=="blocked"))
+                        (job.Status=="idle" || job.Status=="failed" || job.Status=="interrupted" || job.Status=="blocked" || job.Status=="needs_assessment"))
                         tray.ShowBalloonTip(5000,"Claude · "+job.Label,job.Preview+" · 작업 관리 및 이력에서 확인하세요.", ToolTipIcon.Warning);
                     seenJobs[job.Id]=job.Status;
                     items.Add(job);
@@ -1134,7 +1141,7 @@ namespace ClaudeDelegate
             jobList.Items.Clear();
             foreach (var job in items) {
                 var local=new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc).AddMilliseconds(job.Last).ToLocalTime();
-                var row=new ListViewItem(new [] { job.Label,local.ToString("MM-dd HH:mm:ss"),job.Mode,job.Category??"",job.Preview });
+                var row=new ListViewItem(new [] { job.Label,local.ToString("MM-dd HH:mm:ss"),job.Mode,job.Category??"",job.FollowUps+" / "+job.Warnings,job.Preview });
                 row.Tag=job;
                 row.Name=job.Id;
                 if (job.Status=="idle" || job.Status=="failed" || job.Status=="rejected") row.ForeColor=Color.Firebrick;
@@ -1155,7 +1162,8 @@ namespace ClaudeDelegate
             jobList.Columns.Add("마지막 활동",136);
             jobList.Columns.Add("유형",100);
             jobList.Columns.Add("오류 분류",115);
-            jobList.Columns.Add("작업",405);
+            jobList.Columns.Add("후속 / 경고",100);
+            jobList.Columns.Add("작업",305);
             var panel=new FlowLayoutPanel {Dock=DockStyle.Bottom,Height=44,Padding=new Padding(6)};
             var stop=new Button {Text="작업 중단",Enabled=false,AutoSize=true};
             var resume=new Button {Text="새 실행으로 재개",Enabled=false,AutoSize=true};
@@ -1172,7 +1180,8 @@ namespace ClaudeDelegate
                 bool available=job!=null && !busyJobs.Contains(job.Id);
                 stop.Enabled=available && job.Active && job.Status!="stopping";
                 resume.Enabled=available && job.CanResume;
-                details.Text=job==null ? "" : job.Preview+" · 재시도 "+job.Retries+"회\r\n"+job.Folder+"\r\n"+(job.Next??job.Error??job.Url??"");
+                details.Text=job==null ? "" : job.Preview+" · "+job.CliStatus+" "+job.Outcome+
+                    (job.Integrated.HasValue ? (job.Integrated.Value ? " · 통합" : " · 미통합") : "")+" · 재시도 "+job.Retries+"회\r\n"+job.Folder+"\r\n"+(job.Next??job.Error??job.Url??"")+(job.Warnings>0 ? " · "+job.Warning : "");
             };
             stop.Click+=(s,e)=>ControlJob(selected(),false);
             resume.Click+=(s,e)=>ControlJob(selected(),true);

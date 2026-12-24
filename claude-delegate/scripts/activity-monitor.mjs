@@ -5,6 +5,14 @@ import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+export function activitySummary(result) {
+  return {
+    cliStatus: result.cliStatus, outcome: result.implementation?.outcome ?? result.reviewOutcome,
+    integrated: result.implementation?.integrated, followUpCount: result.followUpActions?.length ?? 0,
+    warningCount: result.warnings?.length ?? 0, warning: result.warnings?.join(' · ').slice(0, 300),
+  };
+}
+
 function chatTitle(chatId) {
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   const index = path.join(codexHome, 'session_index.jsonl');
