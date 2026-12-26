@@ -418,6 +418,30 @@ test('implementation tools enforce declared read/write paths and fixed tests', a
   assert.equal((await executeTool(config, 'read_file', { path: 'new.js' })).content, null);
 });
 
+test('run_test has no deadline and still honors shutdown', async t => {
+  const f = fixture(t);
+  const config = {
+    workspace: f.root, files: ['src/a.js'], auditPath: path.join(f.base, 'tools.jsonl'),
+    tests: [
+      { id: 'unit', command: process.execPath, args: ['-e', 'console.log("done")'] },
+      { id: 'pending', command: process.execPath, args: ['-e', 'setTimeout(() => {}, 10000)'] },
+    ],
+  };
+  const timer = t.mock.method(globalThis, 'setTimeout');
+  const run = executeTool(config, 'run_test', { id: 'unit' });
+  const deadlines = timer.mock.callCount();
+  timer.mock.restore();
+  assert.equal((await run).passed, true);
+  assert.equal(deadlines, 0);
+
+  const shutdown = new AbortController();
+  const pending = executeTool(config, 'run_test', { id: 'pending' }, shutdown.signal);
+  shutdown.abort();
+  const result = await pending;
+  assert.equal(result.passed, false);
+  assert.match(result.failure, /abort/i);
+});
+
 test('workspace validation detects unlisted outputs and changed read-only context', t => {
   const f = fixture(t);
   const config = { workspace: path.join(f.root, 'other'), files: ['b.js'], allowedFiles: [] };

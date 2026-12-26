@@ -36,7 +36,7 @@ function workspaceSnapshot(config) {
 
 async function runTest(config, spec, signal) {
   const beforeHash = workspaceSnapshot(config).hash;
-  const output = await capture(spec.command, spec.args, { cwd: config.workspace, env: process.env, ...(signal ? { signal } : {}) }, '', 120000);
+  const output = await capture(spec.command, spec.args, { cwd: config.workspace, env: process.env, ...(signal ? { signal } : {}) }, '', null);
   let afterHash = null;
   let snapshotError = null;
   try { afterHash = workspaceSnapshot(config).hash; }
